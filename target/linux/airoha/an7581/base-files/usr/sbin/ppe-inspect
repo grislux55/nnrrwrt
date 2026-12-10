@@ -21,6 +21,12 @@ if [ -r "$PPE_DIR/config" ]; then
 else
 	echo "config: unavailable"
 fi
+if [ -r "$PPE_DIR/napi_budget" ]; then
+	printf "napi_budget: %s\n" "$(cat "$PPE_DIR/napi_budget")"
+fi
+if [ -r "$PPE_DIR/napi_defer" ]; then
+	printf "napi_defer: %s\n" "$(cat "$PPE_DIR/napi_defer")"
+fi
 
 echo "[2] PPE Entries Summary"
 if [ -r "$PPE_DIR/summary" ]; then
@@ -59,7 +65,7 @@ fi
 if [ -r /proc/sys/net/core/rps_sock_flow_entries ]; then
 	echo "rps_sock_flow_entries=$(cat /proc/sys/net/core/rps_sock_flow_entries)"
 fi
-for qpath in /sys/class/net/pon0/queues/rx-* /sys/class/net/lan*/queues/rx-*; do
+for qpath in /sys/class/net/eth0/queues/rx-* /sys/class/net/pon0/queues/rx-* /sys/class/net/lan*/queues/rx-*; do
 	[ -d "$qpath" ] || continue
 	devname="$(basename "$(dirname "$(dirname "$qpath")")")"
 	qname="$(basename "$qpath")"

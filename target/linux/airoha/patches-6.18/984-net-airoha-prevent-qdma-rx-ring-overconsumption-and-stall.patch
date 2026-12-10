@@ -78,7 +78,7 @@ index 0ce1724..842fb04 100644
  	struct airoha_queue *q = container_of(napi, struct airoha_queue, napi);
 @@ -1173,16 +1186,36 @@ static int airoha_qdma_rx_napi_poll(struct napi_struct *napi, int budget)
  
- 	if (done < budget && napi_complete(napi)) {
+ 	if (done < budget && napi_complete_done(napi, done)) {
  		struct airoha_qdma *qdma = q->qdma;
 -		int i, qid = q - &qdma->q_rx[0];
 -		int intr_reg = qid < RX_DONE_HIGH_OFFSET ? QDMA_INT_REG_IDX1

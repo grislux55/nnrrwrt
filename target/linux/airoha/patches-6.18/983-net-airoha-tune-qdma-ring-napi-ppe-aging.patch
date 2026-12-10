@@ -1,23 +1,29 @@
 From: grislux55 <jebchou.hg@gmail.com>
-Subject: [PATCH] net: airoha: tune QDMA rings, NAPI budgets, and PPE aging
+Subject: [PATCH] net: airoha: tune QDMA rings, NAPI budgets/deferral, and PPE aging
 
 Tune QDMA RX queue 0 ring depth for 512 MB AN7581 targets
 (rx_ring_size=2048, lro_rx_ring_size=64), raise PPE CPU-reason RX queues
 1 and 6 from 32 to 256 descriptors to match factory qdma_wan.ko, and scale
 page_pool.pool_size to the queue page capacity while keeping the upstream
 tx_ring_size=1024 and standard NAPI_POLL_WEIGHT=64 via
-netif_napi_add_weight / netif_napi_add_tx_weight. Default the PPE bind
-aging timers to the factory initialization `hw_nat -U 60 60 5 15`:
-TCP 60s, UDP 60s, TCP FIN 5s, and non-TCP/UDP 15s.
+netif_napi_add_weight / netif_napi_add_tx_weight.
 
-Expose module parameters and runtime /sys/kernel/debug/ppe/{aging,napi_budget}
-controls.
+Switch RX and TX NAPI completion from napi_complete() to
+napi_complete_done(napi, done) and configure conservative default
+gro_flush_timeout (20000 ns) and napi_defer_hard_irqs (2) on
+eth->napi_dev so high-PPS CPU paths coalesce interrupts and batch GRO
+packets using standard Linux NAPI deferral. Default the PPE bind aging
+timers to the factory initialization `hw_nat -U 60 60 5 15`: TCP 60s,
+UDP 60s, TCP FIN 5s, and non-TCP/UDP 15s.
+
+Expose module parameters and runtime
+/sys/kernel/debug/ppe/{aging,napi_budget,napi_defer} controls.
 
 Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 ---
 --- a/drivers/net/ethernet/airoha/airoha_eth.c
 +++ b/drivers/net/ethernet/airoha/airoha_eth.c
-@@ -24,6 +24,29 @@
+@@ -24,6 +24,39 @@
  
  static const struct net_device_ops airoha_netdev_ops;
  
@@ -40,6 +46,16 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +module_param(rx_napi_weight, uint, 0444);
 +MODULE_PARM_DESC(rx_napi_weight, "QDMA RX NAPI poll weight (16-64)");
 +
++static unsigned long rx_gro_flush_timeout = 20000;
++module_param(rx_gro_flush_timeout, ulong, 0444);
++MODULE_PARM_DESC(rx_gro_flush_timeout,
++		 "QDMA NAPI GRO flush timeout in nanoseconds (0-1000000)");
++
++static unsigned int rx_napi_defer_irqs = 2;
++module_param(rx_napi_defer_irqs, uint, 0444);
++MODULE_PARM_DESC(rx_napi_defer_irqs,
++		 "QDMA NAPI hard IRQ defer poll rounds (0-16)");
++
 +static unsigned int tx_napi_weight = NAPI_POLL_WEIGHT;
 +module_param(tx_napi_weight, uint, 0444);
 +MODULE_PARM_DESC(tx_napi_weight, "QDMA TX NAPI poll weight (16-64)");
@@ -47,7 +63,16 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  u32 airoha_rr(void __iomem *base, u32 offset)
  {
  	return readl(base + offset);
-@@ -1198,6 +1221,7 @@
+@@ -1148,7 +1181,7 @@
+ 		done += cur;
+ 	} while (cur && done < budget);
+ 
+-	if (done < budget && napi_complete(napi)) {
++	if (done < budget && napi_complete_done(napi, done)) {
+ 		struct airoha_qdma *qdma = q->qdma;
+ 		int i, qid = q - &qdma->q_rx[0];
+ 		int intr_reg = qid < RX_DONE_HIGH_OFFSET ? QDMA_INT_REG_IDX1
+@@ -1195,6 +1228,7 @@
  	if (!q->desc)
  		return -ENOMEM;
  
@@ -55,7 +80,8 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  	pp_params.order = lro_q ? AIROHA_LRO_PAGE_ORDER : 0;
  	pp_params.max_len = PAGE_SIZE << pp_params.order;
  
-@@ -1211,6 +1235,9 @@
+@@ -1208,7 +1242,10 @@
+ 
  	q->buf_size = lro_q ? pp_params.max_len : pp_params.max_len / 2;
  	q->ndesc = ndesc;
 -	netif_napi_add(eth->napi_dev, &q->napi, airoha_qdma_rx_napi_poll);
@@ -66,7 +92,7 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  
  	airoha_qdma_wr(qdma, REG_RX_RING_BASE(qid), dma_addr);
  	airoha_qdma_rmw(qdma, REG_RX_RING_SIZE(qid),
-@@ -1306,15 +1331,22 @@
+@@ -1275,15 +1312,22 @@
  	int i;
  
  	for (i = 0; i < ARRAY_SIZE(qdma->q_rx); i++) {
@@ -92,7 +118,18 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  		if (err)
  			return err;
  	}
-@@ -1553,6 +1578,9 @@
+@@ -1483,7 +1527,7 @@
+ 				IRQ_CLEAR_LEN_MASK, (done & 0x7f));
+ 	}
+ 
+-	if (done < budget && napi_complete(napi))
++	if (done < budget && napi_complete_done(napi, done))
+ 		airoha_qdma_irq_enable(&qdma->irq_banks[0], QDMA_INT_REG_IDX0,
+ 				       TX_DONE_INT_MASK(id));
+ 
+@@ -1549,8 +1593,11 @@
+ 	irq_q->size = size;
+ 	irq_q->qdma = qdma;
  
 -	netif_napi_add_tx(eth->napi_dev, &irq_q->napi,
 -			  airoha_qdma_tx_napi_poll);
@@ -104,7 +141,7 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  
  	airoha_qdma_wr(qdma, REG_TX_IRQ_BASE(id), dma_addr);
  	airoha_qdma_rmw(qdma, REG_TX_IRQ_CFG(id), TX_IRQ_DEPTH_MASK,
-@@ -1594,6 +1628,7 @@
+@@ -1563,6 +1610,7 @@
  
  static int airoha_qdma_init_tx(struct airoha_qdma *qdma)
  {
@@ -112,7 +149,7 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  	int i, err;
  
  	for (i = 0; i < ARRAY_SIZE(qdma->q_tx_irq); i++) {
-@@ -1605,7 +1640,7 @@
+@@ -1574,7 +1622,7 @@
  
  	for (i = 0; i < ARRAY_SIZE(qdma->q_tx); i++) {
  		err = airoha_qdma_init_tx_queue(&qdma->q_tx[i], qdma,
@@ -121,7 +158,7 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  		if (err)
  			return err;
  	}
-@@ -1613,6 +1648,43 @@
+@@ -1582,6 +1630,63 @@
  	return 0;
  }
  
@@ -162,12 +199,44 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +	}
 +}
 +
++void airoha_eth_get_napi_defer(struct airoha_eth *eth,
++			       unsigned long *timeout_ns,
++			       unsigned int *defer_irqs)
++{
++	*timeout_ns = READ_ONCE(eth->napi_dev->gro_flush_timeout);
++	*defer_irqs = READ_ONCE(eth->napi_dev->napi_defer_hard_irqs);
++}
++
++void airoha_eth_set_napi_defer(struct airoha_eth *eth,
++			       unsigned long timeout_ns,
++			       unsigned int defer_irqs)
++{
++	timeout_ns = min_t(unsigned long, timeout_ns, 1000000UL);
++	defer_irqs = min_t(unsigned int, defer_irqs, 16U);
++	WRITE_ONCE(rx_gro_flush_timeout, timeout_ns);
++	WRITE_ONCE(rx_napi_defer_irqs, defer_irqs);
++	WRITE_ONCE(eth->napi_dev->gro_flush_timeout, timeout_ns);
++	WRITE_ONCE(eth->napi_dev->napi_defer_hard_irqs, defer_irqs);
++}
++
  static void airoha_qdma_tx_cleanup(struct airoha_qdma *qdma)
  {
  	u32 status;
+@@ -4858,6 +4963,10 @@
+ 
+ 	/* Enable threaded NAPI by default */
+ 	eth->napi_dev->threaded = true;
++	WRITE_ONCE(eth->napi_dev->gro_flush_timeout,
++		   min_t(unsigned long, rx_gro_flush_timeout, 1000000UL));
++	WRITE_ONCE(eth->napi_dev->napi_defer_hard_irqs,
++		   min_t(unsigned int, rx_napi_defer_irqs, 16U));
+ 	strscpy(eth->napi_dev->name, "qdma_eth", sizeof(eth->napi_dev->name));
+ 	platform_set_drvdata(pdev, eth);
+ 
 --- a/drivers/net/ethernet/airoha/airoha_eth.h
 +++ b/drivers/net/ethernet/airoha/airoha_eth.h
-@@ -40,9 +40,11 @@
+@@ -41,8 +41,10 @@
+ #define IRQ_QUEUE_LEN(_n)		((_n) ? 1024 : 2048)
  #define TX_DSCP_NUM			1024
  #define RX_DSCP_NUM(_n)			\
 -	((_n) ==  2 ? 128 :		\
@@ -178,9 +247,7 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  	 (_n) == 11 ? 128 :		\
  	 (_n) == 15 ? 128 :		\
  	 (_n) ==  0 ? 1024 : 32)
- 
- #define AIROHA_LRO_PAGE_ORDER		get_order(SZ_16K)
-@@ -857,6 +859,16 @@
+@@ -854,6 +856,22 @@
  extern bool airoha_pon_pbit_ib2_pcp;
  void airoha_ppe_remove_egress_flows(struct airoha_gdm_dev *dev);
  void airoha_ppe_flush_pon_flows(struct airoha_eth *eth);
@@ -190,6 +257,12 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +void airoha_eth_set_napi_budget(struct airoha_eth *eth,
 +				unsigned int rx_weight,
 +				unsigned int tx_weight);
++void airoha_eth_get_napi_defer(struct airoha_eth *eth,
++			       unsigned long *timeout_ns,
++			       unsigned int *defer_irqs);
++void airoha_eth_set_napi_defer(struct airoha_eth *eth,
++			       unsigned long timeout_ns,
++			       unsigned int defer_irqs);
 +void airoha_ppe_get_aging(struct airoha_ppe *ppe, u16 *non_l4, u16 *udp,
 +			  u16 *tcp, u16 *tcp_fin);
 +void airoha_ppe_set_aging(struct airoha_ppe *ppe, u16 non_l4, u16 udp,
@@ -308,7 +381,7 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  			      PPE_SRAM_TABLE_EN_MASK |
 --- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
 +++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
-@@ -373,6 +373,118 @@
+@@ -326,6 +326,174 @@
  	return count;
  }
  
@@ -424,15 +497,75 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +	.write = airoha_ppe_debugfs_napi_budget_write,
 +};
 +
++static int airoha_ppe_debugfs_napi_defer_show(struct seq_file *m,
++					      void *private)
++{
++	struct airoha_ppe *ppe = m->private;
++	unsigned long timeout_ns;
++	unsigned int defer_irqs;
++
++	airoha_eth_get_napi_defer(ppe->eth, &timeout_ns, &defer_irqs);
++	seq_printf(m, "gro_flush_timeout_ns=%lu napi_defer_hard_irqs=%u\n",
++		   timeout_ns, defer_irqs);
++
++	return 0;
++}
++
++static int airoha_ppe_debugfs_napi_defer_open(struct inode *inode,
++					      struct file *file)
++{
++	return single_open(file, airoha_ppe_debugfs_napi_defer_show,
++			   inode->i_private);
++}
++
++static ssize_t airoha_ppe_debugfs_napi_defer_write(struct file *file,
++						   const char __user *user_buf,
++						   size_t count, loff_t *ppos)
++{
++	struct seq_file *m = file->private_data;
++	struct airoha_ppe *ppe = m->private;
++	unsigned long timeout_ns;
++	unsigned int defer_irqs;
++	char buf[32];
++
++	if (count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, user_buf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++
++	if (sscanf(buf, "%lu %u", &timeout_ns, &defer_irqs) != 2)
++		return -EINVAL;
++	if (timeout_ns > 1000000UL || defer_irqs > 16U)
++		return -ERANGE;
++
++	airoha_eth_set_napi_defer(ppe->eth, timeout_ns, defer_irqs);
++
++	return count;
++}
++
++static const struct file_operations airoha_ppe_debugfs_napi_defer_fops = {
++	.owner = THIS_MODULE,
++	.open = airoha_ppe_debugfs_napi_defer_open,
++	.read = seq_read,
++	.llseek = seq_lseek,
++	.release = single_release,
++	.write = airoha_ppe_debugfs_napi_defer_write,
++};
++
  static const struct file_operations airoha_ppe_debugfs_pon_pbit_fops = {
  	.owner = THIS_MODULE,
  	.open = airoha_ppe_debugfs_pon_pbit_open,
-@@ -353,4 +465,8 @@
+@@ -353,6 +521,12 @@
+ 			    &airoha_ppe_debugfs_bind_rate_fops);
+ 	debugfs_create_file("pon_pbit_offload", 0644, ppe->debugfs_dir, ppe,
  			    &airoha_ppe_debugfs_pon_pbit_fops);
 +	debugfs_create_file("aging", 0644, ppe->debugfs_dir, ppe,
 +			    &airoha_ppe_debugfs_aging_fops);
 +	debugfs_create_file("napi_budget", 0644, ppe->debugfs_dir, ppe,
 +			    &airoha_ppe_debugfs_napi_budget_fops);
++	debugfs_create_file("napi_defer", 0644, ppe->debugfs_dir, ppe,
++			    &airoha_ppe_debugfs_napi_defer_fops);
  	debugfs_create_file("entries", 0444, ppe->debugfs_dir, ppe,
  			    &airoha_ppe_debugfs_foe_all_fops);
  	debugfs_create_file("bind", 0444, ppe->debugfs_dir, ppe,

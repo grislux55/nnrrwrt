@@ -15,9 +15,9 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 --- a/drivers/net/ethernet/airoha/airoha_eth.h
 +++ b/drivers/net/ethernet/airoha/airoha_eth.h
 @@ -877,10 +877,26 @@
- void airoha_eth_set_napi_budget(struct airoha_eth *eth,
- 				unsigned int rx_weight,
- 				unsigned int tx_weight);
+ void airoha_eth_set_napi_defer(struct airoha_eth *eth,
+ 			       unsigned long timeout_ns,
+ 			       unsigned int defer_irqs);
 +struct airoha_ppe_flow_summary {
 +	u32 total;
 +	u32 bind;
