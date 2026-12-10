@@ -1,5 +1,5 @@
 From: grislux55 <jebchou.hg@gmail.com>
-Subject: [PATCH] net: airoha: sync FE MAC filter range with active upper devices
+Subject: [PATCH] net: airoha: sync FE MAC filter range with L3 upper devices
 
 AN7581 FE uses REG_FE_WAN_MAC_H/LMIN/LMAX and REG_FE_LAN_MAC_H/LMIN/LMAX
 to identify router-destined frames ("My MAC") for L3 PPE flow parsing.
@@ -9,38 +9,57 @@ incoming packets addressed to that cloned MAC do not match FE_WAN_MAC or
 FE_LAN_MAC and are classified as L2B instead of IPv4/IPv6 5-tuple flows,
 preventing downlink L3 hardware offload.
 
-Register a netdevice notifier to synchronize the FE WAN/LAN MAC filter
-registers whenever an active upper VLAN, bridge, or macvlan Ethernet
-device changes state, address, or upper linkage. Exclude isolated
-management and IPTV interfaces (tr069* and br-iptv) by default, provide
-an optional fe_mac_sync_wan_dev module parameter to lock onto a
-preferred WAN upper interface, and keep an exact [low, low] point (or
-tight <= 16 span for closely spaced cloned uppers) without merging the
-physical port MAC into a wide OUI range.
+Register netdevice, inetaddr, and inet6addr notifiers to synchronize the
+FE WAN/LAN MAC filter registers whenever active L3 upper devices change
+state, address, IP configuration, or upper linkage:
+- Include VLAN and macvlan uppers only when they are not enslaved as L2
+  bridge ports (netif_is_bridge_port()), while excluding tr069* unless
+  explicitly selected via fe_mac_sync_wan_dev.
+- Include bridge masters only when they hold an IPv4 address or a
+  non-link-local unicast IPv6 address (or match fe_mac_sync_wan_dev),
+  automatically skipping transparent L2 bridges such as IPTV bridges
+  without hardcoding bridge names.
+- Re-synchronize from airoha_set_macaddr() for registered devices so
+  internal callers (such as GDM3/4 QoS toggles) do not clobber cloned
+  upper MAC ranges.
 
 Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 ---
 --- a/drivers/net/ethernet/airoha/airoha_eth.h
 +++ b/drivers/net/ethernet/airoha/airoha_eth.h
-@@ -792,6 +792,7 @@
+@@ -795,6 +795,11 @@ struct airoha_eth {
  	struct reset_control_bulk_data *xsi_rsts;
  
  	struct net_device *napi_dev;
 +	struct notifier_block nb;
++	struct notifier_block inetaddr_nb;
++#if IS_ENABLED(CONFIG_IPV6)
++	struct notifier_block inet6addr_nb;
++#endif
  
  	struct airoha_qdma qdma[AIROHA_MAX_NUM_QDMA];
  	struct airoha_gdm_port *ports[AIROHA_MAX_NUM_GDM_PORTS];
 --- a/drivers/net/ethernet/airoha/airoha_eth.c
 +++ b/drivers/net/ethernet/airoha/airoha_eth.c
-@@ -4,6 +4,7 @@
+@@ -4,12 +4,17 @@
   * Author: Lorenzo Bianconi <lorenzo@kernel.org>
   */
  #include <linux/airoha-eth.h>
 +#include <linux/if_vlan.h>
++#include <linux/inetdevice.h>
  #include <linux/of.h>
  #include <linux/of_net.h>
  #include <linux/of_reserved_mem.h>
-@@ -47,6 +48,12 @@
+ #include <linux/pcs/pcs.h>
+ #include <linux/platform_device.h>
+ #include <linux/slab.h>
++#if IS_ENABLED(CONFIG_IPV6)
++#include <net/addrconf.h>
++#endif
+ #include <linux/tcp.h>
+ #include <linux/u64_stats_sync.h>
+ #include <net/dst_metadata.h>
+@@ -47,6 +52,12 @@ static unsigned int tx_napi_weight = NAP
  module_param(tx_napi_weight, uint, 0644);
  MODULE_PARM_DESC(tx_napi_weight, "QDMA TX NAPI poll weight (16-64)");
  
@@ -53,10 +72,26 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  u32 airoha_rr(void __iomem *base, u32 offset)
  {
  	return readl(base + offset);
-@@ -173,6 +180,253 @@
- 	return 0;
+@@ -101,6 +112,8 @@ static void airoha_qdma_irq_disable(stru
+ 	airoha_qdma_set_irqmask(irq_bank, index, mask, 0);
  }
  
++static void airoha_fe_sync_mac_range(struct airoha_eth *eth, bool is_lan);
++
+ static int airoha_set_macaddr(struct airoha_gdm_dev *dev, const u8 *addr)
+ {
+ 	u8 ref_addr[ETH_ALEN] __aligned(2);
+@@ -170,9 +183,347 @@ static int airoha_set_macaddr(struct air
+ 
+ 	airoha_ppe_init_upd_mem(dev, addr);
+ 
++	if (netdev_from_priv(dev)->reg_state == NETREG_REGISTERED &&
++	    ether_addr_equal(netdev_from_priv(dev)->dev_addr, addr))
++		airoha_fe_sync_mac_range(eth, airoha_is_lan_gdm_dev(dev));
++
++	return 0;
++}
++
 +#define AIROHA_FE_MAC_RANGE_MAX_SPAN	16
 +
 +struct airoha_fe_mac_walk_ctx {
@@ -72,15 +107,49 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +	bool span_exceeded;
 +};
 +
++static bool airoha_fe_mac_sync_is_preferred(const struct net_device *dev,
++					    const char *preferred_wan)
++{
++	return preferred_wan && preferred_wan[0] &&
++	       !strcmp(dev->name, preferred_wan);
++}
++
 +static bool airoha_fe_mac_sync_excluded(const struct net_device *dev,
 +					const char *preferred_wan)
 +{
-+	if (preferred_wan && preferred_wan[0] &&
-+	    !strcmp(dev->name, preferred_wan))
++	if (airoha_fe_mac_sync_is_preferred(dev, preferred_wan))
 +		return false;
 +
-+	return !strncmp(dev->name, "tr069", 5) ||
-+	       !strcmp(dev->name, "br-iptv");
++	return !strncmp(dev->name, "tr069", 5);
++}
++
++static bool airoha_bridge_has_l3_addr_rcu(struct net_device *dev)
++{
++	struct in_device *in_dev = __in_dev_get_rcu(dev);
++#if IS_ENABLED(CONFIG_IPV6)
++	struct inet6_dev *in6_dev;
++#endif
++
++	if (in_dev && rcu_access_pointer(in_dev->ifa_list))
++		return true;
++
++#if IS_ENABLED(CONFIG_IPV6)
++	in6_dev = __in6_dev_get(dev);
++	if (in6_dev) {
++		struct inet6_ifaddr *ifa;
++
++		list_for_each_entry_rcu(ifa, &in6_dev->addr_list, if_list) {
++			int addr_type = ipv6_addr_type(&ifa->addr);
++
++			if ((addr_type & IPV6_ADDR_UNICAST) &&
++			    !(addr_type & (IPV6_ADDR_LINKLOCAL |
++					   IPV6_ADDR_LOOPBACK)))
++				return true;
++		}
++	}
++#endif
++
++	return false;
 +}
 +
 +static bool airoha_is_mac_sync_upper(struct net_device *dev,
@@ -93,18 +162,24 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +	if (airoha_fe_mac_sync_excluded(dev, preferred_wan))
 +		return false;
 +
-+	return is_vlan_dev(dev) || netif_is_bridge_master(dev) ||
-+	       netif_is_macvlan(dev);
++	if (netif_is_bridge_master(dev))
++		return airoha_fe_mac_sync_is_preferred(dev, preferred_wan) ||
++		       airoha_bridge_has_l3_addr_rcu(dev);
++
++	if (is_vlan_dev(dev) || netif_is_macvlan(dev))
++		return !netif_is_bridge_port(dev);
++
++	return false;
 +}
 +
 +static int airoha_fe_collect_upper_mac(struct net_device *upper,
 +				       struct netdev_nested_priv *priv)
 +{
 +	struct airoha_fe_mac_walk_ctx *ctx = priv->data;
++	const char *preferred_wan = ctx->is_lan ? NULL : ctx->preferred_wan;
 +	u32 low, new_min, new_max;
 +
-+	if (!airoha_is_mac_sync_upper(upper,
-+				      ctx->is_lan ? NULL : ctx->preferred_wan))
++	if (!airoha_is_mac_sync_upper(upper, preferred_wan))
 +		return 0;
 +
 +	if (ether_addr_equal(upper->dev_addr, ctx->phys_addr))
@@ -113,8 +188,8 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +	low = (upper->dev_addr[3] << 16) | (upper->dev_addr[4] << 8) |
 +	      upper->dev_addr[5];
 +
-+	if (!ctx->is_lan && ctx->preferred_wan && ctx->preferred_wan[0] &&
-+	    !strcmp(upper->name, ctx->preferred_wan)) {
++	if (!ctx->is_lan &&
++	    airoha_fe_mac_sync_is_preferred(upper, preferred_wan)) {
 +		ether_addr_copy(ctx->ref_addr, upper->dev_addr);
 +		ctx->lmin = low;
 +		ctx->lmax = low;
@@ -151,9 +226,9 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +	ctx->lmin = new_min;
 +	ctx->lmax = new_max;
 +
-+	return 0;
-+}
-+
+ 	return 0;
+ }
+ 
 +static void airoha_fe_sync_mac_range(struct airoha_eth *eth, bool is_lan)
 +{
 +	char preferred_wan[IFNAMSIZ];
@@ -254,17 +329,11 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +	airoha_fe_wr(eth, REG_FE_MAC_LMAX(reg), lmax);
 +}
 +
-+static int airoha_netdev_event(struct notifier_block *nb,
-+			       unsigned long event, void *ptr)
++static void airoha_fe_sync_dev_mac_range(struct airoha_eth *eth,
++					 struct net_device *event_dev)
 +{
-+	struct net_device *event_dev = netdev_notifier_info_to_dev(ptr);
-+	struct airoha_eth *eth = container_of(nb, struct airoha_eth, nb);
 +	bool sync_lan = false, sync_wan = false;
 +	int i;
-+
-+	if (event != NETDEV_UP && event != NETDEV_DOWN &&
-+	    event != NETDEV_CHANGEADDR && event != NETDEV_CHANGEUPPER)
-+		return NOTIFY_DONE;
 +
 +	rcu_read_lock();
 +	for (i = 0; i < ARRAY_SIZE(eth->ports); i++) {
@@ -300,14 +369,67 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +		airoha_fe_sync_mac_range(eth, true);
 +	if (sync_wan)
 +		airoha_fe_sync_mac_range(eth, false);
++}
++
++static int airoha_netdev_event(struct notifier_block *nb,
++			       unsigned long event, void *ptr)
++{
++	struct net_device *event_dev = netdev_notifier_info_to_dev(ptr);
++	struct airoha_eth *eth = container_of(nb, struct airoha_eth, nb);
++
++	if (event != NETDEV_UP && event != NETDEV_DOWN &&
++	    event != NETDEV_CHANGEADDR && event != NETDEV_CHANGEUPPER)
++		return NOTIFY_DONE;
++
++	airoha_fe_sync_dev_mac_range(eth, event_dev);
 +
 +	return NOTIFY_DONE;
 +}
 +
++static int airoha_inetaddr_event(struct notifier_block *nb,
++				 unsigned long event, void *ptr)
++{
++	struct in_ifaddr *ifa = ptr;
++	struct net_device *event_dev;
++	struct airoha_eth *eth = container_of(nb, struct airoha_eth,
++					      inetaddr_nb);
++
++	if ((event != NETDEV_UP && event != NETDEV_DOWN) ||
++	    !ifa || !ifa->ifa_dev)
++		return NOTIFY_DONE;
++
++	event_dev = ifa->ifa_dev->dev;
++	if (netif_is_bridge_master(event_dev))
++		airoha_fe_sync_dev_mac_range(eth, event_dev);
++
++	return NOTIFY_DONE;
++}
++
++#if IS_ENABLED(CONFIG_IPV6)
++static int airoha_inet6addr_event(struct notifier_block *nb,
++				  unsigned long event, void *ptr)
++{
++	struct inet6_ifaddr *ifa = ptr;
++	struct net_device *event_dev;
++	struct airoha_eth *eth = container_of(nb, struct airoha_eth,
++					      inet6addr_nb);
++
++	if ((event != NETDEV_UP && event != NETDEV_DOWN) ||
++	    !ifa || !ifa->idev)
++		return NOTIFY_DONE;
++
++	event_dev = ifa->idev->dev;
++	if (netif_is_bridge_master(event_dev))
++		airoha_fe_sync_dev_mac_range(eth, event_dev);
++
++	return NOTIFY_DONE;
++}
++#endif
++
  static void airoha_set_gdm_port_fwd_cfg(struct airoha_eth *eth, u32 addr,
  					u32 val)
  {
-@@ -5112,6 +5366,11 @@
+@@ -5013,6 +5364,28 @@ static int airoha_probe(struct platform_
  	if (err)
  		goto error_napi_stop;
  
@@ -316,13 +438,34 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +	if (err)
 +		goto error_napi_stop;
 +
++	eth->inetaddr_nb.notifier_call = airoha_inetaddr_event;
++	err = register_inetaddr_notifier(&eth->inetaddr_nb);
++	if (err) {
++		unregister_netdevice_notifier(&eth->nb);
++		goto error_napi_stop;
++	}
++
++#if IS_ENABLED(CONFIG_IPV6)
++	eth->inet6addr_nb.notifier_call = airoha_inet6addr_event;
++	err = register_inet6addr_notifier(&eth->inet6addr_nb);
++	if (err) {
++		unregister_inetaddr_notifier(&eth->inetaddr_nb);
++		unregister_netdevice_notifier(&eth->nb);
++		goto error_napi_stop;
++	}
++#endif
++
  	return 0;
  
  error_napi_stop:
-@@ -5156,6 +5415,8 @@
+@@ -5057,6 +5430,12 @@ static void airoha_remove(struct platfor
  	struct airoha_eth *eth = platform_get_drvdata(pdev);
  	int i;
  
++#if IS_ENABLED(CONFIG_IPV6)
++	unregister_inet6addr_notifier(&eth->inet6addr_nb);
++#endif
++	unregister_inetaddr_notifier(&eth->inetaddr_nb);
 +	unregister_netdevice_notifier(&eth->nb);
 +
  	for (i = 0; i < ARRAY_SIZE(eth->qdma); i++) {
