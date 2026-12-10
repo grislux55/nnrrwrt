@@ -66,7 +66,7 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  
 +static char fe_mac_sync_wan_dev[IFNAMSIZ];
 +module_param_string(fe_mac_sync_wan_dev, fe_mac_sync_wan_dev,
-+		    sizeof(fe_mac_sync_wan_dev), 0644);
++		    sizeof(fe_mac_sync_wan_dev), 0444);
 +MODULE_PARM_DESC(fe_mac_sync_wan_dev,
 +		 "Preferred active WAN upper netdev for FE WAN MAC range sync");
 +

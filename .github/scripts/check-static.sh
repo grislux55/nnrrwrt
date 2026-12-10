@@ -86,6 +86,15 @@ fi
 grep -q '^define Device/nokia_xg-040g-md-ubi$' target/linux/airoha/image/an7581.mk || fail "an7581.mk missing Device/nokia_xg-040g-md-ubi"
 grep -q 'DEVICE_PACKAGES' target/linux/airoha/image/an7581.mk || fail "an7581.mk missing DEVICE_PACKAGES"
 [ -f configs/release.config ] || fail "Missing configs/release.config"
+[ -f configs/debug-lockdep.config ] || fail "Missing configs/debug-lockdep.config"
+grep -q '^CONFIG_KERNEL_PROVE_LOCKING=y$' configs/debug-lockdep.config || fail "configs/debug-lockdep.config missing CONFIG_KERNEL_PROVE_LOCKING=y"
+[ -f target/linux/airoha/an7581/base-files/etc/sysctl.d/20-nnrrwrt-net.conf ] || fail "Missing AN7581 network sysctl drop-in"
+while IFS= read -r sysctl_file; do
+	while IFS= read -r sline; do
+		[[ -z "$sline" || "$sline" =~ ^[[:space:]]*# ]] && continue
+		[[ "$sline" =~ ^[a-z0-9._-]+=[0-9[:space:]]+$ ]] || fail "Invalid sysctl line in $sysctl_file: $sline"
+	done < "$sysctl_file"
+done < <(find target/linux/airoha -path '*/base-files/etc/sysctl.d/*.conf' -type f | sort)
 
 echo "[4/5] Checking target/linux/airoha/patches-6.18 patch series..."
 patch_count=0

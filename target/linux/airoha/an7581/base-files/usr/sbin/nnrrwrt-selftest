@@ -62,6 +62,14 @@ irq_cpu_for_name() {
 	printf '%s\n' "$cpu"
 }
 
+has_lower_dev() {
+	local _l
+	for _l in "$1"/lower_*; do
+		[ -e "$_l" ] && return 0
+	done
+	return 1
+}
+
 check_rps_dev() {
 	local dev="$1" excl_cpu="$2" rps_file rps_hex rps_dec
 	rps_file="/sys/class/net/$dev/queues/rx-0/rps_cpus"
@@ -105,9 +113,29 @@ QDMA0_CPU="$(irq_cpu_for_name airoha_eth.0 || true)"
 QDMA1_CPU="$(irq_cpu_for_name airoha_eth.4 || true)"
 [ -n "$QDMA0_CPU" ] && pass "airoha_eth.0 (QDMA0) pinned to CPU$QDMA0_CPU" || warn "airoha_eth.0 IRQ not found"
 [ -n "$QDMA1_CPU" ] && pass "airoha_eth.4 (QDMA1) pinned to CPU$QDMA1_CPU" || warn "airoha_eth.4 IRQ not found"
-check_rps_dev eth0 "$QDMA0_CPU"
-check_rps_dev lan1 "$QDMA0_CPU"
-check_rps_dev pon0 "$QDMA1_CPU"
+
+RPS_CHECKED=0
+for netdev in /sys/class/net/*; do
+	[ -d "$netdev/queues" ] || continue
+	[ -L "$netdev/device/driver" ] || continue
+	driver="$(readlink "$netdev/device/driver" 2>/dev/null || true)"
+	[ "${driver##*/}" = "airoha_eth" ] || continue
+	has_lower_dev "$netdev" && continue
+
+	devname="${netdev##*/}"
+	if [ -e "$netdev/xpon" ]; then
+		check_rps_dev "$devname" "$QDMA1_CPU"
+	else
+		case "$devname" in
+			pon*|wan*) check_rps_dev "$devname" "$QDMA1_CPU" ;;
+			*) check_rps_dev "$devname" "$QDMA0_CPU" ;;
+		esac
+	fi
+	RPS_CHECKED=$((RPS_CHECKED + 1))
+done
+if [ "$RPS_CHECKED" -eq 0 ]; then
+	warn "No physical airoha_eth netdevs discovered under /sys/class/net"
+fi
 
 # 2. PPE offload, NAPI deferral & FullCone observation
 printf '\n[2/5] PPE Offload, NAPI Deferral & Firewall\n'
@@ -138,9 +166,30 @@ else
 	warn "firewall4 hardware offload not fully enabled (sw=$FW_SW hw=$FW_HW fullcone=$FW_FC)"
 fi
 if [ -r "$PPE_DIR/entries" ]; then
-	UDP_BND="$(awk '/(BND|BIND)/ && /UDP/ { c++ } END { print c+0 }' "$PPE_DIR/entries" 2>/dev/null || echo 0)"
-	TCP_BND="$(awk '/(BND|BIND)/ && /TCP/ { c++ } END { print c+0 }' "$PPE_DIR/entries" 2>/dev/null || echo 0)"
-	pass "PPE active bound entries: tcp=$TCP_BND udp=$UDP_BND (fullcone=$FW_FC)"
+	PPE_BND="$(awk '
+		/(^|[[:space:]])(BND|BIND)([[:space:]]|$)/ {
+			if ($0 ~ /IPv4|IPV4/) v4++
+			else if ($0 ~ /IPv6|IPV6/) v6++
+			else if ($0 ~ /L2B/) l2b++
+		}
+		END { printf "ipv4=%d ipv6=%d l2b=%d", v4+0, v6+0, l2b+0 }
+	' "$PPE_DIR/entries" 2>/dev/null || echo "ipv4=0 ipv6=0 l2b=0")"
+	pass "PPE active bound entries: $PPE_BND"
+fi
+if [ -r /proc/net/nf_conntrack ]; then
+	CT_OFFLOAD="$(awk '
+		/\[HW_OFFLOAD\]/ {
+			if ($3 == "tcp") hw_tcp++
+			else if ($3 == "udp") hw_udp++
+			next
+		}
+		/\[OFFLOAD\]/ {
+			if ($3 == "tcp") sw_tcp++
+			else if ($3 == "udp") sw_udp++
+		}
+		END { printf "hw_tcp=%d hw_udp=%d sw_tcp=%d sw_udp=%d", hw_tcp+0, hw_udp+0, sw_tcp+0, sw_udp+0 }
+	' /proc/net/nf_conntrack 2>/dev/null || echo "hw_tcp=0 hw_udp=0 sw_tcp=0 sw_udp=0")"
+	pass "Conntrack offload flows: $CT_OFFLOAD (fullcone=$FW_FC)"
 fi
 
 # 3. Network sysctl & TCP congestion persistence
@@ -169,11 +218,18 @@ fi
 
 # 4. UBI health, security guardrails & rpcd responsiveness
 printf '\n[4/5] UBI Health, Security Guardrails & rpcd Latency\n'
-if [ -d /sys/class/ubi/ubi0 ]; then
-	BAD_PEB="$(read_num /sys/class/ubi/ubi0/bad_peb_count || echo -1)"
-	MAX_EC="$(read_num /sys/class/ubi/ubi0/max_ec || echo -1)"
+UBI_FOUND=0
+for udev in /sys/class/ubi/ubi[0-9]*; do
+	[ -d "$udev" ] || continue
+	uname="${udev##*/}"
+	case "$uname" in
+		*_*) continue ;;
+	esac
+	UBI_FOUND=1
+	BAD_PEB="$(read_num "$udev/bad_peb_count" || echo -1)"
+	MAX_EC="$(read_num "$udev/max_ec" || echo -1)"
 	CORRUPT_VOLS=""
-	for vdir in /sys/class/ubi/ubi0_*; do
+	for vdir in "/sys/class/ubi/${uname}_"*; do
 		[ -r "$vdir/corrupted" ] || continue
 		if [ "$(cat "$vdir/corrupted" 2>/dev/null || echo 0)" != "0" ]; then
 			vname="$(cat "$vdir/name" 2>/dev/null || basename "$vdir")"
@@ -181,12 +237,13 @@ if [ -d /sys/class/ubi/ubi0 ]; then
 		fi
 	done
 	if [ -n "$CORRUPT_VOLS" ]; then
-		fail "Corrupted UBI volumes detected: $CORRUPT_VOLS"
+		fail "$uname corrupted volumes detected: $CORRUPT_VOLS"
 	else
-		pass "UBI healthy (corrupted=0 bad_peb_count=$BAD_PEB max_ec=$MAX_EC)"
+		pass "$uname healthy (corrupted=0 bad_peb_count=$BAD_PEB max_ec=$MAX_EC)"
 	fi
-else
-	warn "No /sys/class/ubi/ubi0 (non-UBI board or initramfs)"
+done
+if [ "$UBI_FOUND" -eq 0 ]; then
+	warn "No UBI device found under /sys/class/ubi (non-UBI board or initramfs)"
 fi
 
 if [ -x /usr/libexec/airoha-pon-data ]; then

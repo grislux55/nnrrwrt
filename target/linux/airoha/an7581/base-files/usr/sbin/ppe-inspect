@@ -65,13 +65,25 @@ fi
 if [ -r /proc/sys/net/core/rps_sock_flow_entries ]; then
 	echo "rps_sock_flow_entries=$(cat /proc/sys/net/core/rps_sock_flow_entries)"
 fi
-for qpath in /sys/class/net/eth0/queues/rx-* /sys/class/net/pon0/queues/rx-* /sys/class/net/lan*/queues/rx-*; do
-	[ -d "$qpath" ] || continue
-	devname="$(basename "$(dirname "$(dirname "$qpath")")")"
-	qname="$(basename "$qpath")"
-	rps_cpus="$(cat "$qpath/rps_cpus" 2>/dev/null || echo -)"
-	rps_flow_cnt="$(cat "$qpath/rps_flow_cnt" 2>/dev/null || echo -)"
-	printf "  %s/%s: rps_cpus=%s rps_flow_cnt=%s\n" "$devname" "$qname" "$rps_cpus" "$rps_flow_cnt"
+has_lower_dev() {
+	local _l
+	for _l in "$1"/lower_*; do
+		[ -e "$_l" ] && return 0
+	done
+	return 1
+}
+for netdev in /sys/class/net/*; do
+	[ -d "$netdev/queues" ] || continue
+	[ -L "$netdev/device/driver" ] || continue
+	has_lower_dev "$netdev" && continue
+	devname="${netdev##*/}"
+	for qpath in "$netdev"/queues/rx-*; do
+		[ -d "$qpath" ] || continue
+		qname="${qpath##*/}"
+		rps_cpus="$(cat "$qpath/rps_cpus" 2>/dev/null || echo -)"
+		rps_flow_cnt="$(cat "$qpath/rps_flow_cnt" 2>/dev/null || echo -)"
+		printf "  %s/%s: rps_cpus=%s rps_flow_cnt=%s\n" "$devname" "$qname" "$rps_cpus" "$rps_flow_cnt"
+	done
 done
 
 echo "[4] Crypto Hardware & CPU Features"

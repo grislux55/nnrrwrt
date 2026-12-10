@@ -70,14 +70,14 @@ apply_ppe_bind_rate() {
 	config_load airoha_accel
 	ppe_enabled=0
 	ppe_l2b=10
-	ppe_l3=10
+	ppe_l3=4
 	config_get_bool ppe_enabled ppe enabled 0
 	config_get ppe_l2b ppe bind_rate_l2b 10
-	config_get ppe_l3 ppe bind_rate_l3 10
+	config_get ppe_l3 ppe bind_rate_l3 4
 
 	if [ "$ppe_enabled" -eq 1 ]; then
 		is_valid_rate "$ppe_l2b" || ppe_l2b=10
-		is_valid_rate "$ppe_l3" || ppe_l3=10
+		is_valid_rate "$ppe_l3" || ppe_l3=4
 		printf '%s %s\n' "$ppe_l2b" "$ppe_l3" > "$PPE_BIND_RATE_PATH"
 	else
 		printf '%s %s\n' "$DEFAULT_UPSTREAM_RATE" "$DEFAULT_UPSTREAM_RATE" > "$PPE_BIND_RATE_PATH"
