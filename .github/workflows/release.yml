@@ -318,7 +318,17 @@ jobs:
           CCACHE_COMPILERCHECK: "content"
           CCACHE_SLOPPINESS: "time_macros,locale"
         run: |
-          make -j"$(nproc)"
+          if ! make -j"$(nproc)" BUILD_LOG=1; then
+            echo "::group::Failed OpenWrt build logs (tail)"
+            if [ -d logs ]; then
+              find logs -type f -name '*.txt' -print0 | xargs -0 ls -t 2>/dev/null | head -n 5 | while IFS= read -r f; do
+                echo "===== $f ====="
+                tail -n 120 "$f"
+              done
+            fi
+            echo "::endgroup::"
+            exit 1
+          fi
           if [ -x staging_dir/host/bin/ccache ]; then
             CCACHE_DIR="$PWD/.ccache" staging_dir/host/bin/ccache -s
           fi
