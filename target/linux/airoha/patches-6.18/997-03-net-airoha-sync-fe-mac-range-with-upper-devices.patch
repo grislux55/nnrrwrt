@@ -27,10 +27,11 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 ---
 --- a/drivers/net/ethernet/airoha/airoha_eth.h
 +++ b/drivers/net/ethernet/airoha/airoha_eth.h
-@@ -795,6 +795,11 @@ struct airoha_eth {
+@@ -795,6 +795,12 @@
  	struct reset_control_bulk_data *xsi_rsts;
  
  	struct net_device *napi_dev;
++	spinlock_t mac_sync_lock;
 +	struct notifier_block nb;
 +	struct notifier_block inetaddr_nb;
 +#if IS_ENABLED(CONFIG_IPV6)
@@ -59,7 +60,7 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  #include <linux/tcp.h>
  #include <linux/u64_stats_sync.h>
  #include <net/dst_metadata.h>
-@@ -47,6 +52,12 @@ static unsigned int tx_napi_weight = NAP
+@@ -57,6 +62,12 @@
  module_param(tx_napi_weight, uint, 0444);
  MODULE_PARM_DESC(tx_napi_weight, "QDMA TX NAPI poll weight (16-64)");
  
@@ -72,7 +73,7 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  u32 airoha_rr(void __iomem *base, u32 offset)
  {
  	return readl(base + offset);
-@@ -101,6 +112,8 @@ static void airoha_qdma_irq_disable(stru
+@@ -111,6 +122,8 @@
  	airoha_qdma_set_irqmask(irq_bank, index, mask, 0);
  }
  
@@ -81,7 +82,7 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  static int airoha_set_macaddr(struct airoha_gdm_dev *dev, const u8 *addr)
  {
  	u8 ref_addr[ETH_ALEN] __aligned(2);
-@@ -170,9 +183,347 @@ static int airoha_set_macaddr(struct air
+@@ -180,9 +193,350 @@
  
  	airoha_ppe_init_upd_mem(dev, addr);
  
@@ -89,9 +90,9 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +	    ether_addr_equal(netdev_from_priv(dev)->dev_addr, addr))
 +		airoha_fe_sync_mac_range(eth, airoha_is_lan_gdm_dev(dev));
 +
-+	return 0;
-+}
-+
+ 	return 0;
+ }
+ 
 +#define AIROHA_FE_MAC_RANGE_MAX_SPAN	16
 +
 +struct airoha_fe_mac_walk_ctx {
@@ -226,9 +227,9 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +	ctx->lmin = new_min;
 +	ctx->lmax = new_max;
 +
- 	return 0;
- }
- 
++	return 0;
++}
++
 +static void airoha_fe_sync_mac_range(struct airoha_eth *eth, bool is_lan)
 +{
 +	char preferred_wan[IFNAMSIZ];
@@ -237,6 +238,7 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +	u32 phys_lmin = 0, phys_lmax = 0;
 +	bool phys_found = false;
 +	const u8 *use_oui;
++	unsigned long flags;
 +	u32 reg, lmin, lmax;
 +	int i;
 +
@@ -323,10 +325,12 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +	}
 +
 +	reg = is_lan ? REG_FE_LAN_MAC_H : REG_FE_WAN_MAC_H;
++	spin_lock_irqsave(&eth->mac_sync_lock, flags);
 +	airoha_fe_wr(eth, reg,
 +		     (use_oui[0] << 16) | (use_oui[1] << 8) | use_oui[2]);
 +	airoha_fe_wr(eth, REG_FE_MAC_LMIN(reg), lmin);
 +	airoha_fe_wr(eth, REG_FE_MAC_LMAX(reg), lmax);
++	spin_unlock_irqrestore(&eth->mac_sync_lock, flags);
 +}
 +
 +static void airoha_fe_sync_dev_mac_range(struct airoha_eth *eth,
@@ -429,7 +433,15 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  static void airoha_set_gdm_port_fwd_cfg(struct airoha_eth *eth, u32 addr,
  					u32 val)
  {
-@@ -5013,6 +5364,28 @@ static int airoha_probe(struct platform_
+@@ -4964,6 +5318,7 @@
+ 		return -EINVAL;
+ 
+ 	eth->dev = &pdev->dev;
++	spin_lock_init(&eth->mac_sync_lock);
+ 
+ 	err = dma_set_mask_and_coherent(eth->dev, DMA_BIT_MASK(32));
+ 	if (err) {
+@@ -5047,6 +5402,28 @@
  	if (err)
  		goto error_napi_stop;
  
@@ -458,7 +470,7 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  	return 0;
  
  error_napi_stop:
-@@ -5057,6 +5430,12 @@ static void airoha_remove(struct platfor
+@@ -5091,6 +5468,12 @@
  	struct airoha_eth *eth = platform_get_drvdata(pdev);
  	int i;
  
