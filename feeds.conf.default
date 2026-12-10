@@ -4,7 +4,7 @@ src-git routing https://github.com/openwrt/routing.git^ea8633da9c461a9bdc62a0323
 src-git telephony https://github.com/openwrt/telephony.git^06feffc2c154993f555b43756ef7db6dd7e58225
 src-git video https://github.com/openwrt/video.git^97137d9e4bbf2d5b8fc74b49d2a8641f21855032
 src-git nnrrwrt_drivers https://github.com/grislux55/nnrrwrt-drivers.git^aa3e8e032f8f0b2b845706748f3f4b0d53bf1440
-src-git nnrrwrt_packages https://github.com/grislux55/nnrrwrt-packages.git^00d83c12291318e545a9f6e0ea643168663537a0
+src-git nnrrwrt_packages https://github.com/grislux55/nnrrwrt-packages.git^11cd49d94fe4851334ec73e295eacb2ec74dc175
 #src-git targets https://github.com/openwrt/targets.git
 #src-git oldpackages http://git.openwrt.org/packages.git
 #src-link custom /usr/src/openwrt/custom-feed
