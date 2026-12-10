@@ -1,0 +1,255 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Read-only on-device regression self-test for NNRRWrt AN7581 targets.
+# Usage: nnrrwrt-selftest [--bench]
+
+set -u
+
+RUN_BENCH=0
+for arg in "$@"; do
+	case "$arg" in
+		--bench) RUN_BENCH=1 ;;
+		-h|--help)
+			printf 'Usage: %s [--bench]\n' "$0"
+			exit 0
+			;;
+		*)
+			printf 'Unknown argument: %s\n' "$arg" >&2
+			exit 2
+			;;
+	esac
+done
+
+PASS_CNT=0
+WARN_CNT=0
+FAIL_CNT=0
+
+pass() {
+	PASS_CNT=$((PASS_CNT + 1))
+	printf '[PASS] %s\n' "$*"
+}
+
+warn() {
+	WARN_CNT=$((WARN_CNT + 1))
+	printf '[WARN] %s\n' "$*"
+}
+
+fail() {
+	FAIL_CNT=$((FAIL_CNT + 1))
+	printf '[FAIL] %s\n' "$*"
+}
+
+read_num() {
+	local val
+	val="$(cat "$1" 2>/dev/null || true)"
+	case "$val" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	printf '%s\n' "$val"
+}
+
+irq_cpu_for_name() {
+	local target="$1" irq eff cpu
+	[ -r /proc/interrupts ] || return 1
+	irq="$(awk -v name="$target" '$NF == name { sub(/:$/, "", $1); print $1; exit }' /proc/interrupts)"
+	[ -n "$irq" ] || return 1
+	eff="$(cat "/proc/irq/$irq/effective_affinity_list" 2>/dev/null || true)"
+	cpu="${eff%%[,-]*}"
+	case "$cpu" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	printf '%s\n' "$cpu"
+}
+
+check_rps_dev() {
+	local dev="$1" excl_cpu="$2" rps_file rps_hex rps_dec
+	rps_file="/sys/class/net/$dev/queues/rx-0/rps_cpus"
+	[ -r "$rps_file" ] || return 0
+	rps_hex="$(tr -d ' \n,' < "$rps_file" 2>/dev/null || true)"
+	rps_dec=$((0x${rps_hex:-0}))
+	if [ "$rps_dec" -eq 0 ]; then
+		fail "$dev rx-0 rps_cpus is 0 (RPS disabled)"
+		return
+	fi
+	if [ -n "$excl_cpu" ] && [ "${PS_MODE:-1}" = "1" ]; then
+		if [ "$((rps_dec & (1 << excl_cpu)))" -ne 0 ]; then
+			warn "$dev rx-0 rps_cpus=0x$rps_hex overlaps IRQ CPU$excl_cpu"
+		else
+			pass "$dev rx-0 rps_cpus=0x$rps_hex (excludes IRQ CPU$excl_cpu)"
+		fi
+	else
+		pass "$dev rx-0 rps_cpus=0x$rps_hex"
+	fi
+}
+
+printf '=== NNRRWrt On-Device Self-Test ===\n'
+
+# 1. IRQ affinity & RPS / RFS
+printf '\n[1/5] IRQ Affinity, RPS & RFS\n'
+PS_MODE="$(uci -q get network.@globals[0].packet_steering 2>/dev/null || true)"
+SF_CFG="$(uci -q get network.@globals[0].steering_flows 2>/dev/null || true)"
+RFS_LIVE="$(read_num /proc/sys/net/core/rps_sock_flow_entries || echo 0)"
+if [ "$PS_MODE" = "1" ] || [ "$PS_MODE" = "2" ]; then
+	pass "packet_steering=$PS_MODE steering_flows=${SF_CFG:-unset} live_rps_sock_flow_entries=$RFS_LIVE"
+else
+	fail "packet_steering is '${PS_MODE:-unset}' (expected 1 or 2)"
+fi
+if [ "$RFS_LIVE" -ge 4096 ]; then
+	pass "RFS flow table sized at $RFS_LIVE entries (>= 4096)"
+else
+	warn "RFS flow table is $RFS_LIVE entries (recommended >= 4096)"
+fi
+
+QDMA0_CPU="$(irq_cpu_for_name airoha_eth.0 || true)"
+QDMA1_CPU="$(irq_cpu_for_name airoha_eth.4 || true)"
+[ -n "$QDMA0_CPU" ] && pass "airoha_eth.0 (QDMA0) pinned to CPU$QDMA0_CPU" || warn "airoha_eth.0 IRQ not found"
+[ -n "$QDMA1_CPU" ] && pass "airoha_eth.4 (QDMA1) pinned to CPU$QDMA1_CPU" || warn "airoha_eth.4 IRQ not found"
+check_rps_dev eth0 "$QDMA0_CPU"
+check_rps_dev lan1 "$QDMA0_CPU"
+check_rps_dev pon0 "$QDMA1_CPU"
+
+# 2. PPE offload, NAPI deferral & FullCone observation
+printf '\n[2/5] PPE Offload, NAPI Deferral & Firewall\n'
+PPE_DIR="/sys/kernel/debug/ppe"
+if [ -r "$PPE_DIR/summary" ]; then
+	SUMMARY="$(cat "$PPE_DIR/summary" 2>/dev/null || true)"
+	pass "PPE summary: $SUMMARY"
+else
+	fail "PPE debugfs summary missing ($PPE_DIR/summary)"
+fi
+if [ -r "$PPE_DIR/bind_rate" ]; then
+	pass "PPE bind_rate: $(tr '\n' ' ' < "$PPE_DIR/bind_rate" 2>/dev/null)"
+else
+	warn "PPE bind_rate unavailable"
+fi
+if [ -r "$PPE_DIR/napi_defer" ]; then
+	NAPI_DEFER="$(cat "$PPE_DIR/napi_defer" 2>/dev/null || true)"
+	pass "QDMA napi_defer: $NAPI_DEFER"
+else
+	warn "QDMA napi_defer debugfs unavailable"
+fi
+FW_SW="$(uci -q get firewall.@defaults[0].flow_offloading 2>/dev/null || echo 0)"
+FW_HW="$(uci -q get firewall.@defaults[0].flow_offloading_hw 2>/dev/null || echo 0)"
+FW_FC="$(uci -q get firewall.@defaults[0].fullcone 2>/dev/null || echo 0)"
+if [ "$FW_SW" = "1" ] && [ "$FW_HW" = "1" ]; then
+	pass "firewall4 offload enabled (sw=$FW_SW hw=$FW_HW fullcone=$FW_FC)"
+else
+	warn "firewall4 hardware offload not fully enabled (sw=$FW_SW hw=$FW_HW fullcone=$FW_FC)"
+fi
+if [ -r "$PPE_DIR/entries" ]; then
+	UDP_BND="$(awk '/(BND|BIND)/ && /UDP/ { c++ } END { print c+0 }' "$PPE_DIR/entries" 2>/dev/null || echo 0)"
+	TCP_BND="$(awk '/(BND|BIND)/ && /TCP/ { c++ } END { print c+0 }' "$PPE_DIR/entries" 2>/dev/null || echo 0)"
+	pass "PPE active bound entries: tcp=$TCP_BND udp=$UDP_BND (fullcone=$FW_FC)"
+fi
+
+# 3. Network sysctl & TCP congestion persistence
+printf '\n[3/5] Network Sysctl & TCP Congestion Persistence\n'
+check_sysctl_min() {
+	local key="$1" path="$2" min_val="$3" cur
+	cur="$(read_num "$path" || echo 0)"
+	if [ "$cur" -ge "$min_val" ]; then
+		pass "$key=$cur (>= $min_val)"
+	else
+		fail "$key=$cur (expected >= $min_val)"
+	fi
+}
+check_sysctl_min "net.core.rmem_max" /proc/sys/net/core/rmem_max 4194304
+check_sysctl_min "net.core.wmem_max" /proc/sys/net/core/wmem_max 4194304
+check_sysctl_min "net.core.netdev_max_backlog" /proc/sys/net/core/netdev_max_backlog 4096
+check_sysctl_min "net.netfilter.nf_conntrack_max" /proc/sys/net/netfilter/nf_conntrack_max 65536
+
+CONG_LIVE="$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || true)"
+CONG_CONF="/etc/sysctl.d/99-nnrrwrt-tcp-cong.conf"
+if [ -r "$CONG_CONF" ] && grep -qxF "net.ipv4.tcp_congestion_control=$CONG_LIVE" "$CONG_CONF"; then
+	pass "tcp_congestion_control=$CONG_LIVE persisted in $CONG_CONF"
+else
+	fail "tcp_congestion_control=$CONG_LIVE does not match $CONG_CONF"
+fi
+
+# 4. UBI health, security guardrails & rpcd responsiveness
+printf '\n[4/5] UBI Health, Security Guardrails & rpcd Latency\n'
+if [ -d /sys/class/ubi/ubi0 ]; then
+	BAD_PEB="$(read_num /sys/class/ubi/ubi0/bad_peb_count || echo -1)"
+	MAX_EC="$(read_num /sys/class/ubi/ubi0/max_ec || echo -1)"
+	CORRUPT_VOLS=""
+	for vdir in /sys/class/ubi/ubi0_*; do
+		[ -r "$vdir/corrupted" ] || continue
+		if [ "$(cat "$vdir/corrupted" 2>/dev/null || echo 0)" != "0" ]; then
+			vname="$(cat "$vdir/name" 2>/dev/null || basename "$vdir")"
+			CORRUPT_VOLS="${CORRUPT_VOLS:+$CORRUPT_VOLS,}$vname"
+		fi
+	done
+	if [ -n "$CORRUPT_VOLS" ]; then
+		fail "Corrupted UBI volumes detected: $CORRUPT_VOLS"
+	else
+		pass "UBI healthy (corrupted=0 bad_peb_count=$BAD_PEB max_ec=$MAX_EC)"
+	fi
+else
+	warn "No /sys/class/ubi/ubi0 (non-UBI board or initramfs)"
+fi
+
+if [ -x /usr/libexec/airoha-pon-data ]; then
+	if /usr/libexec/airoha-pon-data read rootfs_data >/dev/null 2>&1; then
+		fail "Security regression: airoha-pon-data allowed reading rootfs_data"
+	else
+		pass "Security guard: airoha-pon-data rejected rootfs_data read"
+	fi
+fi
+
+if command -v ubus >/dev/null 2>&1; then
+	T0="$(awk '{ printf "%d", $1 * 1000 }' /proc/uptime 2>/dev/null || echo 0)"
+	if ubus call luci.nnrrwrt_dashboard get_fast >/dev/null 2>&1; then
+		T1="$(awk '{ printf "%d", $1 * 1000 }' /proc/uptime 2>/dev/null || echo 0)"
+		DT="$((T1 - T0))"
+		if [ "$DT" -le 500 ]; then
+			pass "rpcd luci.nnrrwrt_dashboard get_fast succeeded in ${DT} ms"
+		else
+			warn "rpcd luci.nnrrwrt_dashboard get_fast slow (${DT} ms)"
+		fi
+	else
+		warn "ubus luci.nnrrwrt_dashboard get_fast unavailable"
+	fi
+fi
+
+# 5. Idle service footprint
+printf '\n[5/5] Idle Service Footprint\n'
+HAS_KSMBD_SHARE=0
+[ -n "$(uci -q get ksmbd.@share[0] 2>/dev/null || true)" ] && HAS_KSMBD_SHARE=1
+[ -s /var/run/config/ksmbd ] && grep -q "config share" /var/run/config/ksmbd 2>/dev/null && HAS_KSMBD_SHARE=1
+[ -f /etc/ksmbd/ksmbd.conf ] && [ ! -L /etc/ksmbd/ksmbd.conf ] && HAS_KSMBD_SHARE=1
+if [ "$HAS_KSMBD_SHARE" -eq 0 ]; then
+	if [ -d /sys/module/ksmbd ]; then
+		warn "ksmbd.ko is loaded despite zero active shares"
+	else
+		pass "ksmbd.ko not loaded when idle (0 shares)"
+	fi
+else
+	pass "ksmbd shares configured; skipping idle module check"
+fi
+
+TS_EN="$(uci -q get tailscale.settings.service_enabled 2>/dev/null || true)"
+if [ "$TS_EN" = "0" ]; then
+	if pgrep -x tailscaled >/dev/null 2>&1; then
+		fail "tailscaled is running while service_enabled=0"
+	else
+		pass "tailscaled idle (service_enabled=0)"
+	fi
+fi
+
+if [ "$RUN_BENCH" -eq 1 ]; then
+	printf '\n[BENCH] OpenSSL Crypto Throughput (Default vs Userspace NEON)\n'
+	if command -v openssl >/dev/null 2>&1; then
+		printf -- '--- Default OpenSSL config (with devcrypto if enabled) ---\n'
+		openssl speed -seconds 2 -evp aes-128-gcm 2>&1 | tail -n 3
+		openssl speed -seconds 2 -evp chacha20-poly1305 2>&1 | tail -n 3
+		printf -- '--- Pure userspace (OPENSSL_CONF=/dev/null) ---\n'
+		OPENSSL_CONF=/dev/null openssl speed -seconds 2 -evp aes-128-gcm 2>&1 | tail -n 3
+		OPENSSL_CONF=/dev/null openssl speed -seconds 2 -evp chacha20-poly1305 2>&1 | tail -n 3
+	else
+		warn "openssl binary not installed; skipping crypto benchmark"
+	fi
+fi
+
+printf '\n=== Summary: %d PASS, %d WARN, %d FAIL ===\n' "$PASS_CNT" "$WARN_CNT" "$FAIL_CNT"
+[ "$FAIL_CNT" -eq 0 ]

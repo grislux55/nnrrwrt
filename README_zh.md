@@ -65,8 +65,10 @@ sudo bash -c 'bash <(curl -s https://build-scripts.immortalwrt.org/init_build_en
 git clone https://github.com/grislux55/nnrrwrt.git
 cd nnrrwrt
 
-# 3. 更新并安装 feeds（软件包源）
+# 3. 更新、打补丁并安装 feeds（软件包源）
+# （全部 feed 已锁定 SHA；若本地已有 feeds/ 目录，刷新时需加 -f 参数）
 ./scripts/feeds update -a
+./scripts/apply-feed-patches.sh
 ./scripts/feeds install -a
 
 # 4. 选择构建配置

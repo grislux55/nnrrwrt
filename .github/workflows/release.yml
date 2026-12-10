@@ -289,8 +289,6 @@ jobs:
               exit 1
             fi
           fi
-          grep -E '^CONFIG_(TARGET_airoha|TARGET_MULTI_PROFILE|DEVEL|CCACHE|AUTOREMOVE|USE_APK|SIGNED_PACKAGES|SIGN_EACH_PACKAGE|USE_LLVM|BPF_TOOLCHAIN|TOOLCHAIN|GCC|BINUTILS|GDB|MUSL|GLIBC|USE_MUSL|USE_GLIBC|USE_RUST|RUST_|PKG_CC_STACKPROTECTOR|SSP_SUPPORT|FORTIFY|RELRO|ASLR|PIE)' .config \
-            | LC_ALL=C sort > tmp/toolchain-cache-key.txt
 
       - name: Cache downloads
         uses: actions/cache@v4
@@ -300,15 +298,6 @@ jobs:
           restore-keys: |
             nnrrwrt-dl-${{ matrix.target }}-
             ponwrt-dl-${{ matrix.target }}-
-
-      - name: Cache tools and toolchain
-        id: cache-toolchain
-        uses: actions/cache@v4
-        with:
-          path: |
-            staging_dir/host
-            staging_dir/toolchain-*
-          key: nnrrwrt-toolchain-v2-${{ runner.os }}-ubuntu2404-${{ matrix.target }}-${{ hashFiles('tools/**', 'toolchain/**', 'package/system/apk/**', 'package/system/fwtool/**', 'package/system/ucert/**', 'package/system/usign/**', 'package/libs/libubox/**', 'package/libs/libjson-c/**', 'include/host-build.mk', 'include/toolchain-build.mk', 'include/subdir.mk', 'include/kernel-version.mk', 'include/prereq-build.mk', 'rules.mk', 'Makefile', 'tmp/toolchain-cache-key.txt') }}
 
       - name: Cache ccache
         uses: actions/cache@v4

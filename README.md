@@ -65,8 +65,10 @@ sudo bash -c 'bash <(curl -s https://build-scripts.immortalwrt.org/init_build_en
 git clone https://github.com/grislux55/nnrrwrt.git
 cd nnrrwrt
 
-# 3. Update and install feeds
+# 3. Update, patch, and install feeds
+# (All feeds are SHA-pinned; pass -f to update an existing local feeds/ directory)
 ./scripts/feeds update -a
+./scripts/apply-feed-patches.sh
 ./scripts/feeds install -a
 
 # 4. Select configuration
