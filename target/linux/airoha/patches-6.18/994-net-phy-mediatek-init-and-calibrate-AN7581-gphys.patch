@@ -8,11 +8,14 @@ defaults with BMCR_PDOWN set and wiping bootloader calibration.
 Join MDIO 9..12 as a PHY package in an7581_phy_probe(), load the stock
 eth_ephy Clause-45, Clause-22, and Token-Ring baseline tables across
 the package once, run shared Rext calibration on MDIO 9 followed by
-per-port R45, TX offset, and TX amplitude calibration with per-port TX
-amplitude compensation, apply the runtime DSP/Token-Ring registers with
-EEE advertisement cleared and downshift enabled, and clear BMCR_PDOWN
-for enabled ports in an7581_phy_config_init(). Keep a separate
-an7583_phy_probe() so AN7583 stays unchanged.
+per-port R45, TX offset, and TX amplitude calibration, apply the
+runtime DSP/Token-Ring registers with EEE advertisement cleared and
+downshift enabled, and clear BMCR_PDOWN for enabled ports in
+an7581_phy_config_init(). Gate the Nokia XG-040G per-port TX amplitude
+offset compensation table behind the board switch DT property
+airoha,gphy-tx-amp-comp so other AN7581 boards keep silicon calibration
+without board-specific TX offsets. Keep a separate an7583_phy_probe()
+so AN7583 stays unchanged.
 
 Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 ---
@@ -26,7 +29,7 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  #include <linux/mfd/syscon.h>
  #include <linux/module.h>
  #include <linux/nvmem-consumer.h>
-@@ -1418,8 +1419,857 @@ static int mt7981_phy_probe(struct phy_d
+@@ -1418,8 +1419,891 @@
  	return mt798x_phy_calibration(phydev);
  }
  
@@ -796,8 +799,41 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +			    MTK_PHY_PAGE_STANDARD);
 +}
 +
++static bool an7581_phy_use_tx_amp_comp(struct phy_device *phydev)
++{
++	struct device_node *np = phydev->mdio.dev.of_node;
++	struct device_node *parent;
++	bool enable = false;
++
++	if (!np)
++		return false;
++	if (of_property_read_bool(np, "airoha,gphy-tx-amp-comp"))
++		return true;
++
++	parent = of_get_parent(np);
++	while (parent) {
++		struct device_node *next;
++
++		if (of_property_read_bool(parent, "airoha,gphy-tx-amp-comp")) {
++			enable = true;
++			of_node_put(parent);
++			break;
++		}
++		if (of_device_is_compatible(parent, "airoha,en7581-switch")) {
++			of_node_put(parent);
++			break;
++		}
++		next = of_get_parent(parent);
++		of_node_put(parent);
++		parent = next;
++	}
++
++	return enable;
++}
++
 +static void an7581_phy_probe_shared(struct phy_device *phydev)
 +{
++	bool tx_amp_comp = an7581_phy_use_tx_amp_comp(phydev);
 +	unsigned int offset, i;
 +
 +	phy_lock_mdio_bus(phydev);
@@ -829,7 +865,8 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +		__an7581_phy_cal_port(phydev, offset);
 +
 +	for (offset = 0; offset < AN7581_PHY_COUNT; offset++) {
-+		__an7581_phy_tx_amp_comp(phydev, offset);
++		if (tx_amp_comp)
++			__an7581_phy_tx_amp_comp(phydev, offset);
 +		__an7581_phy_normal_init_port(phydev, offset);
 +	}
 +
@@ -884,7 +921,7 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  	struct mtk_socphy_priv *priv;
  	struct pinctrl *pinctrl;
  
-@@ -1508,9 +2358,14 @@ static struct phy_driver mtk_socphy_driv
+@@ -1508,9 +2392,14 @@
  	{
  		PHY_ID_MATCH_EXACT(MTK_GPHY_ID_AN7581),
  		.name		= "Airoha AN7581 PHY",
@@ -899,7 +936,7 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  		.led_blink_set	= mt798x_phy_led_blink_set,
  		.led_brightness_set = mt798x_phy_led_brightness_set,
  		.led_hw_is_supported = mt798x_phy_led_hw_is_supported,
-@@ -1522,7 +2377,7 @@ static struct phy_driver mtk_socphy_driv
+@@ -1522,7 +2411,7 @@
  		PHY_ID_MATCH_EXACT(MTK_GPHY_ID_AN7583),
  		.name		= "Airoha AN7583 PHY",
  		.config_init	= an7583_phy_config_init,

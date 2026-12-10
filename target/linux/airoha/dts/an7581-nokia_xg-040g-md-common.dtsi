@@ -214,6 +214,7 @@
 
 &switch {
 	status = "okay";
+	airoha,gphy-tx-amp-comp;
 
 	pinctrl-names = "default";
 	pinctrl-0 = <&mdio_pins>;
