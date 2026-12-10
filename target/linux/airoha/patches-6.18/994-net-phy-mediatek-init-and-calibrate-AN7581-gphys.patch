@@ -29,7 +29,7 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  #include <linux/mfd/syscon.h>
  #include <linux/module.h>
  #include <linux/nvmem-consumer.h>
-@@ -1418,8 +1419,891 @@
+@@ -1418,8 +1419,899 @@
  	return mt798x_phy_calibration(phydev);
  }
  
@@ -99,10 +99,6 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +	{ MDIO_MMD_VEND2, 0x27c, 0x0808 },
 +	{ MDIO_MMD_VEND2, 0x27b, 0x1177 },
 +	{ MDIO_MMD_VEND2, 0x417, 0x7775 },
-+	{ MDIO_MMD_VEND2, MTK_PHY_LED0_ON_CTRL, 0xc007 },
-+	{ MDIO_MMD_VEND2, MTK_PHY_LED0_BLINK_CTRL, 0x003f },
-+	{ MDIO_MMD_VEND2, MTK_PHY_LED1_ON_CTRL, 0xc007 },
-+	{ MDIO_MMD_VEND2, MTK_PHY_LED1_BLINK_CTRL, 0x003f },
 +	{ MDIO_MMD_VEND2, 0x021, 0x800a },
 +	{ MDIO_MMD_VEND1, 0x000, 0x0187 },
 +	{ MDIO_MMD_VEND1, 0x001, 0x01c3 },
@@ -395,14 +391,11 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +		MTK_PHY_TX_I2MPB_TEST_MODE_C2,
 +		MTK_PHY_TX_I2MPB_TEST_MODE_D2,
 +	};
-+	int orig_bmcr, orig_145, reg_val;
++	int orig_145, reg_val;
 +	unsigned int pair, i;
 +
 +	__phy_package_write(phydev, offset, MTK_EXT_PAGE_ACCESS,
 +			    MTK_PHY_PAGE_STANDARD);
-+	orig_bmcr = __phy_package_read(phydev, offset, MII_BMCR);
-+	if (orig_bmcr < 0)
-+		orig_bmcr = BMCR_PDOWN;
 +	__phy_package_write(phydev, offset, MII_BMCR, BMCR_SPEED1000 | BMCR_FULLDPLX);
 +
 +	__phy_package_write_mmd(phydev, offset, MDIO_MMD_VEND2, 0x100, 0xc000);
@@ -430,8 +423,9 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +
 +	for (pair = 0; pair < 4; pair++) {
 +		int e0_hi, init_out, out, step, idx = 0x20;
-+		u16 r45_val = 0x20;
++		u16 r45_val = an7581_zcal_to_r45_tbl[0x20];
 +		u16 dst_reg = (pair < 2) ? 0x174 : 0x175;
++		bool flipped = false;
 +
 +		e0_hi = __phy_package_read_mmd(phydev, 0, MDIO_MMD_VEND1,
 +					       MTK_PHY_RG_ANA_CAL_RG5);
@@ -453,13 +447,23 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +							e0_hi | idx);
 +				out = __an7581_phy_cal_step(phydev);
 +				if (out < 0)
-+					goto write_r45;
-+				if (out != init_out)
 +					break;
++				if (out != init_out) {
++					flipped = true;
++					break;
++				}
 +			}
-+			r45_val = idx ? an7581_zcal_to_r45_tbl[idx] : 0;
++			if (flipped)
++				r45_val = an7581_zcal_to_r45_tbl[idx];
++			else
++				phydev_warn(phydev,
++					    "AN7581 port %u pair %u R45 calibration failed, using default\n",
++					    offset, pair);
++		} else {
++			phydev_warn(phydev,
++				    "AN7581 port %u pair %u R45 calibration init failed, using default\n",
++				    offset, pair);
 +		}
-+write_r45:
 +		reg_val = __phy_package_read_mmd(phydev, offset, MDIO_MMD_VEND1,
 +						 dst_reg);
 +		if (reg_val < 0)
@@ -586,28 +590,35 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +
 +		init_out = __an7581_phy_cal_step(phydev);
 +		if (init_out < 0) {
-+			__phy_package_write_mmd(phydev, offset, MDIO_MMD_VEND1,
-+						amp_reg[pair],
-+						base_val | (0x20 << shift));
-+			break;
-+		}
++			phydev_warn(phydev,
++				    "AN7581 port %u pair %u TX amp calibration init failed, using default\n",
++				    offset, pair);
++			val = 0x20;
++		} else {
++			bool flipped = false;
 +
-+		step = init_out ? -1 : 1;
-+		while (val != 0x3f && val != 0x00) {
-+			val += step;
-+			__phy_package_write_mmd(phydev, offset, MDIO_MMD_VEND1,
-+						amp_reg[pair],
-+						base_val | (val << shift));
-+			out = __an7581_phy_cal_step(phydev);
-+			if (out < 0) {
++			step = init_out ? -1 : 1;
++			while (val != 0x3f && val != 0x00) {
++				val += step;
 +				__phy_package_write_mmd(phydev, offset,
 +							MDIO_MMD_VEND1,
 +							amp_reg[pair],
-+							base_val | (0x20 << shift));
-+				goto cleanup_amp;
++							base_val |
++							(val << shift));
++				out = __an7581_phy_cal_step(phydev);
++				if (out < 0)
++					break;
++				if (out != init_out) {
++					flipped = true;
++					break;
++				}
 +			}
-+			if (out != init_out)
-+				break;
++			if (!flipped) {
++				phydev_warn(phydev,
++					    "AN7581 port %u pair %u TX amp calibration failed, using default\n",
++					    offset, pair);
++				val = 0x20;
++			}
 +		}
 +
 +		__phy_package_write_mmd(phydev, offset, MDIO_MMD_VEND1,
@@ -617,7 +628,6 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +					(val << shift) | val);
 +	}
 +
-+cleanup_amp:
 +	for (i = 0; i < 8; i++)
 +		__phy_package_write_mmd(phydev, offset, MDIO_MMD_VEND1,
 +					MTK_PHY_RG_DASN_DAC_IN0_A + i, 0x0000);
@@ -664,11 +674,9 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +		__phy_package_write_mmd(phydev, offset, MDIO_MMD_VEND1, 0x171,
 +					reg_val & ~0x0180);
 +
-+	__phy_package_write(phydev, offset, MII_BMCR, orig_bmcr);
 +	__phy_package_write_mmd(phydev, offset, MDIO_MMD_VEND2, 0x100, 0x0000);
 +	__phy_package_write_mmd(phydev, offset, MDIO_MMD_VEND1, 0x145, orig_145);
-+	for (i = 0; i < AN7581_PHY_COUNT; i++)
-+		__phy_package_write_mmd(phydev, i, MDIO_MMD_VEND1, 0x015, 0x0000);
++	__phy_package_write_mmd(phydev, offset, MDIO_MMD_VEND1, 0x015, 0x0000);
 +	__phy_package_write(phydev, offset, MII_BMCR, BMCR_PDOWN);
 +}
 +
@@ -921,7 +929,7 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  	struct mtk_socphy_priv *priv;
  	struct pinctrl *pinctrl;
  
-@@ -1508,9 +2392,14 @@
+@@ -1508,9 +2400,14 @@
  	{
  		PHY_ID_MATCH_EXACT(MTK_GPHY_ID_AN7581),
  		.name		= "Airoha AN7581 PHY",
@@ -936,7 +944,7 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  		.led_blink_set	= mt798x_phy_led_blink_set,
  		.led_brightness_set = mt798x_phy_led_brightness_set,
  		.led_hw_is_supported = mt798x_phy_led_hw_is_supported,
-@@ -1522,7 +2411,7 @@
+@@ -1522,7 +2419,7 @@
  		PHY_ID_MATCH_EXACT(MTK_GPHY_ID_AN7583),
  		.name		= "Airoha AN7583 PHY",
  		.config_init	= an7583_phy_config_init,
