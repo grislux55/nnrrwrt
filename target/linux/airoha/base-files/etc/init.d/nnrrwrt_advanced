@@ -19,6 +19,7 @@ USE_PROCD=1
 THERMAL_DIR="/sys/class/thermal"
 TCP_CONG_FILE="/proc/sys/net/ipv4/tcp_congestion_control"
 TCP_CONG_AVAIL_FILE="/proc/sys/net/ipv4/tcp_available_congestion_control"
+TCP_CONG_SYSCTL_FILE="/etc/sysctl.d/99-nnrrwrt-tcp-cong.conf"
 THROTTLE_MIN=60
 THROTTLE_MAX=110
 
@@ -76,6 +77,33 @@ tcp_cong_available() {
 	return 1
 }
 
+sync_tcp_cong_sysctl() {
+	local cong="$1"
+	local dir="/etc/sysctl.d"
+	local desired tmp cur=""
+
+	desired="# Managed by /etc/init.d/nnrrwrt_advanced
+net.ipv4.tcp_congestion_control=${cong}"
+
+	if [ -r "$TCP_CONG_SYSCTL_FILE" ]; then
+		cur="$(cat "$TCP_CONG_SYSCTL_FILE" 2>/dev/null || true)"
+		[ "$cur" = "$desired" ] && return 0
+	fi
+
+	mkdir -p "$dir" 2>/dev/null || return 0
+	tmp="$(mktemp "$dir/.99-nnrrwrt-tcp-cong.conf.XXXXXX" 2>/dev/null)" || return 0
+	if printf '%s\n' "$desired" > "$tmp" 2>/dev/null; then
+		chmod 644 "$tmp" 2>/dev/null || true
+		mv "$tmp" "$TCP_CONG_SYSCTL_FILE" 2>/dev/null || {
+			rm -f "$tmp"
+			log_warn "cannot update $TCP_CONG_SYSCTL_FILE"
+		}
+	else
+		rm -f "$tmp"
+		log_warn "cannot write $TCP_CONG_SYSCTL_FILE"
+	fi
+}
+
 apply_tcp_cong() {
 	local cong="$1"
 
@@ -95,8 +123,11 @@ apply_tcp_cong() {
 		return 0
 	fi
 
-	printf '%s\n' "$cong" > "$TCP_CONG_FILE" 2>/dev/null ||
+	if printf '%s\n' "$cong" > "$TCP_CONG_FILE" 2>/dev/null; then
+		sync_tcp_cong_sysctl "$cong"
+	else
 		log_warn "cannot write $TCP_CONG_FILE"
+	fi
 }
 
 apply_config() {

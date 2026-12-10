@@ -6,6 +6,32 @@
 
 board_config_update
 
+set_led_usbport_dt() {
+	local obj="$1"
+	local name="$2"
+	local sysfs="$3"
+	shift 3
+	local port_dir="/sys/class/leds/$sysfs/ports"
+	local p pname ports=""
+
+	if [ -d "$port_dir" ]; then
+		for p in "$port_dir"/*; do
+			[ -r "$p" ] || continue
+			if [ "$(cat "$p" 2>/dev/null)" = "1" ]; then
+				pname="${p##*/}"
+				ports="${ports:+$ports }$pname"
+			fi
+		done
+	fi
+
+	if [ -n "$ports" ]; then
+		# shellcheck disable=SC2086
+		ucidef_set_led_usbport "$obj" "$name" "$sysfs" $ports
+	elif [ "$#" -gt 0 ]; then
+		ucidef_set_led_usbport "$obj" "$name" "$sysfs" "$@"
+	fi
+}
+
 board=$(board_name)
 
 case "$board" in
@@ -40,10 +66,12 @@ nokia,xg-040g-md-ubi)
 	ucidef_set_led_netdev "lan2" "lan2" "mt7530-0:0a:green:lan-2" "lan2" "link tx rx"
 	ucidef_set_led_netdev "lan3" "lan3" "mt7530-0:0b:green:lan-3" "lan3" "link tx rx"
 	ucidef_set_led_netdev "lan4" "lan4" "mt7530-0:0c:green:lan-4" "lan4" "link tx rx"
-	if [ "$variant" != "usb-sfp" ]; then
-		ucidef_set_led_usbport "usb1" "USB 1" "green:usb-1" "usb1-port1" "usb2-port1"
+	if [ "$variant" = "usb-sfp" ]; then
+		set_led_usbport_dt "usb2" "USB 2" "green:usb-2" "usb2-port1"
+	else
+		set_led_usbport_dt "usb1" "USB 1" "green:usb-1" "usb1-port1" "usb2-port1"
+		set_led_usbport_dt "usb2" "USB 2" "green:usb-2" "usb3-port1"
 	fi
-	ucidef_set_led_usbport "usb2" "USB 2" "green:usb-2" "usb3-port1" "usb4-port1"
 	;;
 nokia,xg-040g-tf-ubi)
 	ucidef_set_led_netdev "lan2" "lan2" "mt7530-0:0a:green:lan-2" "lan2" "link tx rx"

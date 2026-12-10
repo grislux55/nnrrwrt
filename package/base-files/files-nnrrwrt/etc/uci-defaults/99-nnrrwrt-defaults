@@ -7,24 +7,28 @@
 
 [ "${DISTRIB_ID:-}" = "NNRRWrt" ] || exit 0
 
+nnrrwrt_inited="$(uci -q get system.@system[0].nnrrwrt_init || true)"
 fresh_system=0
 cur_hostname="$(uci -q get system.@system[0].hostname || true)"
-case "$cur_hostname" in
-	""|"ponwrt"|"PonWrt"|"ImmortalWrt"|"OpenWrt")
-		uci set system.@system[0].hostname='NNRRWrt'
-		fresh_system=1
-		;;
-esac
+if [ "$nnrrwrt_inited" != "1" ]; then
+	case "$cur_hostname" in
+		""|"ponwrt"|"PonWrt"|"ImmortalWrt"|"OpenWrt")
+			uci set system.@system[0].hostname='NNRRWrt'
+			fresh_system=1
+			;;
+	esac
+fi
 
-cur_zonename="$(uci -q get system.@system[0].zonename || true)"
-cur_timezone="$(uci -q get system.@system[0].timezone || true)"
-case "$cur_zonename:$cur_timezone" in
-	:|UTC:|UTC:GMT0|UTC:UTC|:GMT0|:UTC)
-		uci set system.@system[0].zonename='Asia/Shanghai'
-		uci set system.@system[0].timezone='CST-8'
-		fresh_system=1
-		;;
-esac
+if [ "$fresh_system" -eq 1 ] && [ "$nnrrwrt_inited" != "1" ]; then
+	cur_zonename="$(uci -q get system.@system[0].zonename || true)"
+	cur_timezone="$(uci -q get system.@system[0].timezone || true)"
+	case "$cur_zonename:$cur_timezone" in
+		:|UTC:|UTC:GMT0|UTC:UTC|:GMT0|:UTC)
+			uci set system.@system[0].zonename='Asia/Shanghai'
+			uci set system.@system[0].timezone='CST-8'
+			;;
+	esac
+fi
 
 if [ -f /etc/config/uhttpd ]; then
 	cur_cn="$(uci -q get uhttpd.defaults.commonname || true)"
@@ -212,6 +216,7 @@ disable_unconfigured_ddns() {
 
 backfill_board_leds
 
+uci set system.@system[0].nnrrwrt_init='1'
 uci commit system
 [ -f /etc/config/uhttpd ] && uci commit uhttpd
 disable_unconfigured_tailscale

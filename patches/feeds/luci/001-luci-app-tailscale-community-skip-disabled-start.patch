@@ -1,0 +1,30 @@
+From: grislux55 <jebchou.hg@gmail.com>
+Subject: [PATCH] luci-app-tailscale-community: skip disabled start_service
+
+Skip apply_settings on boot when tailscale.settings.service_enabled is 0,
+and declare dns_mode local in apply_settings().
+
+---
+--- a/applications/luci-app-tailscale-community/root/etc/init.d/tailscale-settings
++++ b/applications/luci-app-tailscale-community/root/etc/init.d/tailscale-settings
+@@ -84,7 +84,7 @@
+ 	config_load tailscale
+ 
+ 	local accept_routes advertise_exit_node exit_node exit_node_allow_lan_access
+-	local ssh shields_up runwebclient nosnat hostname
++	local ssh dns_mode shields_up runwebclient nosnat hostname
+ 	local enable_relay relay_server_port
+ 
+ 	config_get accept_routes              settings accept_routes              '0'
+@@ -221,6 +221,11 @@
+ }
+ 
+ start_service() {
++	config_load tailscale
++	local service_enabled
++	config_get service_enabled settings service_enabled '1'
++	[ "$service_enabled" = "0" ] && return 0
++
+ 	apply_settings
+ }
+ 
