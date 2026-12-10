@@ -8,25 +8,37 @@ if [ -r /etc/openwrt_release ]; then
 fi
 [ "$DISTRIB_ID" = "NNRRWrt" ] || exit 0
 
+init_done=""
 if [ -f /etc/config/airoha_accel ]; then
-	init_done="$(uci -q get airoha_accel.ppe.nnrrwrt_init)"
-	if [ "$init_done" != "1" ]; then
+	init_done="$(uci -q get airoha_accel.ppe.nnrrwrt_init || true)"
+	if [ -z "$init_done" ]; then
 		uci -q set airoha_accel.ppe.enabled='1'
 		uci -q set airoha_accel.ppe.bind_rate_l2b='10'
-		uci -q set airoha_accel.ppe.bind_rate_l3='10'
-		uci -q set airoha_accel.ppe.nnrrwrt_init='1'
+		uci -q set airoha_accel.ppe.bind_rate_l3='4'
+		uci -q set airoha_accel.ppe.nnrrwrt_init='2'
+		uci -q commit airoha_accel
+	elif [ "$init_done" = "1" ]; then
+		cur_l3="$(uci -q get airoha_accel.ppe.bind_rate_l3 || true)"
+		if [ "$cur_l3" = "10" ]; then
+			uci -q set airoha_accel.ppe.bind_rate_l3='4'
+		fi
+		uci -q set airoha_accel.ppe.nnrrwrt_init='2'
 		uci -q commit airoha_accel
 	fi
 fi
 
 if uci -q get network.@globals[0] >/dev/null 2>&1; then
-	if [ -z "$(uci -q get network.@globals[0].packet_steering)" ]; then
+	net_dirty=0
+	if [ -z "$(uci -q get network.@globals[0].packet_steering || true)" ]; then
 		uci -q set network.@globals[0].packet_steering='1'
+		net_dirty=1
 	fi
-	if [ -z "$(uci -q get network.@globals[0].steering_flows)" ]; then
-		uci -q set network.@globals[0].steering_flows='256'
+	cur_flows="$(uci -q get network.@globals[0].steering_flows || true)"
+	if [ -z "$cur_flows" ] || { [ "$init_done" != "2" ] && [ "$cur_flows" = "256" ]; }; then
+		uci -q set network.@globals[0].steering_flows='4096'
+		net_dirty=1
 	fi
-	uci -q commit network
+	[ "$net_dirty" -eq 1 ] && uci -q commit network
 fi
 
 exit 0
