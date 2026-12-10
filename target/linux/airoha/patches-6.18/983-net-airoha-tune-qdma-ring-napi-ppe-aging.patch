@@ -2,7 +2,9 @@ From: grislux55 <jebchou.hg@gmail.com>
 Subject: [PATCH] net: airoha: tune QDMA rings, NAPI budgets, and PPE aging
 
 Tune QDMA RX queue 0 ring depth for 512 MB AN7581 targets
-(rx_ring_size=2048, lro_rx_ring_size=64) while keeping the upstream
+(rx_ring_size=2048, lro_rx_ring_size=64), raise PPE CPU-reason RX queues
+1 and 6 from 32 to 256 descriptors to match factory qdma_wan.ko, and scale
+page_pool.pool_size to the queue page capacity while keeping the upstream
 tx_ring_size=1024 and standard NAPI_POLL_WEIGHT=64 via
 netif_napi_add_weight / netif_napi_add_tx_weight. Default the PPE bind
 aging timers to the factory initialization `hw_nat -U 60 60 5 15`:
@@ -45,7 +47,15 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  u32 airoha_rr(void __iomem *base, u32 offset)
  {
  	return readl(base + offset);
-@@ -1211,6 +1234,9 @@
+@@ -1198,6 +1221,7 @@
+ 	if (!q->desc)
+ 		return -ENOMEM;
+ 
++	pp_params.pool_size = lro_q ? ndesc : max_t(unsigned int, 256, ndesc / 2);
+ 	pp_params.order = lro_q ? AIROHA_LRO_PAGE_ORDER : 0;
+ 	pp_params.max_len = PAGE_SIZE << pp_params.order;
+ 
+@@ -1211,6 +1235,9 @@
  	q->buf_size = lro_q ? pp_params.max_len : pp_params.max_len / 2;
  	q->ndesc = ndesc;
 -	netif_napi_add(eth->napi_dev, &q->napi, airoha_qdma_rx_napi_poll);
@@ -157,7 +167,20 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  	u32 status;
 --- a/drivers/net/ethernet/airoha/airoha_eth.h
 +++ b/drivers/net/ethernet/airoha/airoha_eth.h
-@@ -857,6 +857,16 @@
+@@ -40,9 +40,11 @@
+ #define TX_DSCP_NUM			1024
+ #define RX_DSCP_NUM(_n)			\
+-	((_n) ==  2 ? 128 :		\
++	((_n) ==  1 ? 256 :		\
++	 (_n) ==  2 ? 128 :		\
+ 	 (_n) ==  4 ? 128 :		\
++	 (_n) ==  6 ? 256 :		\
+ 	 (_n) == 11 ? 128 :		\
+ 	 (_n) == 15 ? 128 :		\
+ 	 (_n) ==  0 ? 1024 : 32)
+ 
+ #define AIROHA_LRO_PAGE_ORDER		get_order(SZ_16K)
+@@ -857,6 +859,16 @@
  extern bool airoha_pon_pbit_ib2_pcp;
  void airoha_ppe_remove_egress_flows(struct airoha_gdm_dev *dev);
  void airoha_ppe_flush_pon_flows(struct airoha_eth *eth);
