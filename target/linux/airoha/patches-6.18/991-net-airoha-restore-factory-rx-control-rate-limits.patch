@@ -8,9 +8,10 @@ first is required because TRTCM mode shares each even/odd meter's
 tick_sel bit, which otherwise clobbers the even ring's tick source.
 
 Upstream airoha_eth routes all normal CPU RX traffic through ring 0
-(2048 descriptors) instead of ring 1, so keep ring 0 at 1000000pps on
-the fast tick while applying the factory control-ring rates to the
-control rings (2, 3, 4, 6, 7, 8, 9, and 11).
+(2048 descriptors), so disable the ingress rate limiter on all
+non-control rings (including ring 0) while applying the factory
+control-ring packet rate limits only to control rings (2, 3, 4, 6, 7,
+8, 9, and 11).
 
 The 32-entry table and final mode write were read from each factory
 module's .rodata at offset 0x670 and from the startup script. The setup
@@ -67,24 +68,24 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  	mode |= unit == TRTCM_PACKET_UNIT ? TRTCM_PKT_MODE : 0;
  	err = airoha_qdma_set_rl_config(qdma, queue_id, REG_INGRESS_TRTCM_CFG,
  					enable, mode);
-@@ -3753,6 +3765,52 @@ static int airoha_qdma_init_rl_config(struct airoha_qdma *qdma, int queue_id,
+@@ -3753,6 +3765,55 @@ static int airoha_qdma_init_rl_config(struct airoha_qdma *qdma, int queue_id,
  					 tick_sel, TRTCM_TICK_SEL);
  }
  
 +static int airoha_qdma_set_factory_rx_limits(struct airoha_qdma *qdma)
 +{
-+	/* XG-040G-MD RX limits in packets per second. Ring 0 carries normal
-+	 * RX data in upstream airoha_eth and must remain unthrottled.
++	/* XG-040G-MD control-ring RX limits in packets per second. Non-control
++	 * rings (including data ring 0) keep rate limiting disabled.
 +	 */
 +	static const u32 limits[AIROHA_NUM_RX_RING] = {
-+		1000000, 1000000, 4000, 4000,
-+		4000, 1000000, 1000, 1000,
-+		1000, 1000, 1000000, 4000,
-+		1000000, 1000000, 1000000, 1000000,
-+		1000000, 1000000, 1000000, 1000000,
-+		1000000, 1000000, 1000000, 1000000,
-+		1000000, 1000000, 1000000, 1000000,
-+		1000000, 1000000, 1000000, 1000000,
++		[2] = 4000,
++		[3] = 4000,
++		[4] = 4000,
++		[6] = 1000,
++		[7] = 1000,
++		[8] = 1000,
++		[9] = 1000,
++		[11] = 4000,
 +	};
 +	struct airoha_eth *eth = qdma->eth;
 +	int i, err;
@@ -104,10 +105,13 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +		if (qdma == &eth->qdma[1] && i == 11)
 +			rate = 1000;
 +
-+		err = airoha_qdma_init_rl_config(qdma, i, true,
++		err = airoha_qdma_init_rl_config(qdma, i, rate != 0,
 +						 TRTCM_PACKET_UNIT);
 +		if (err)
 +			return err;
++
++		if (!rate)
++			continue;
 +
 +		err = airoha_qdma_set_rl_token_bucket(qdma, i, rate, rate);
 +		if (err)

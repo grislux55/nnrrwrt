@@ -212,9 +212,9 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  	int i, j;
 --- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
 +++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
-@@ -269,17 +269,31 @@
+@@ -222,17 +222,31 @@
  }
- DEFINE_SHOW_ATTRIBUTE(airoha_ppe_debugfs_lro_state);
+ DEFINE_SHOW_ATTRIBUTE(airoha_ppe_debugfs_config);
  
 +static int airoha_ppe_debugfs_summary_show(struct seq_file *m, void *private)
 +{

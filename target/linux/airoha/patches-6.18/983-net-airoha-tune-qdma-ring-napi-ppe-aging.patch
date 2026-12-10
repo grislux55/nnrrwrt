@@ -1,11 +1,12 @@
 From: grislux55 <jebchou.hg@gmail.com>
 Subject: [PATCH] net: airoha: tune QDMA rings, NAPI budgets, and PPE aging
 
-Tune default QDMA descriptor ring depths for 512 MB AN7581 targets
-(rx_ring_size=2048, lro_rx_ring_size=64, tx_ring_size=2048), increase
-RX/TX NAPI poll weights to 128 without triggering netif_napi_add_weight
-warnings. Default the PPE bind aging timers to the factory initialization
-`hw_nat -U 60 60 5 15`: TCP 60s, UDP 60s, TCP FIN 5s, and non-TCP/UDP 15s.
+Tune QDMA RX queue 0 ring depth for 512 MB AN7581 targets
+(rx_ring_size=2048, lro_rx_ring_size=64) while keeping the upstream
+tx_ring_size=1024 and standard NAPI_POLL_WEIGHT=64 via
+netif_napi_add_weight / netif_napi_add_tx_weight. Default the PPE bind
+aging timers to the factory initialization `hw_nat -U 60 60 5 15`:
+TCP 60s, UDP 60s, TCP FIN 5s, and non-TCP/UDP 15s.
 
 Expose module parameters and runtime /sys/kernel/debug/ppe/{aging,napi_budget}
 controls.
@@ -14,9 +15,9 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 ---
 --- a/drivers/net/ethernet/airoha/airoha_eth.c
 +++ b/drivers/net/ethernet/airoha/airoha_eth.c
-@@ -29,6 +29,29 @@
- MODULE_PARM_DESC(lro_shared_qdma,
- 		 "Allow LRO on QDMA blocks shared by multiple netdevs");
+@@ -24,6 +24,29 @@
+ 
+ static const struct net_device_ops airoha_netdev_ops;
  
 +static unsigned int rx_ring_size = 2048;
 +module_param(rx_ring_size, uint, 0444);
@@ -28,28 +29,30 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +MODULE_PARM_DESC(lro_rx_ring_size,
 +		 "QDMA LRO RX queue descriptor ring size (32-256)");
 +
-+static unsigned int tx_ring_size = 2048;
++static unsigned int tx_ring_size = TX_DSCP_NUM;
 +module_param(tx_ring_size, uint, 0444);
 +MODULE_PARM_DESC(tx_ring_size,
 +		 "QDMA TX queue descriptor ring size (256-4096)");
 +
-+static unsigned int rx_napi_weight = 128;
++static unsigned int rx_napi_weight = NAPI_POLL_WEIGHT;
 +module_param(rx_napi_weight, uint, 0644);
-+MODULE_PARM_DESC(rx_napi_weight, "QDMA RX NAPI poll weight (16-256)");
++MODULE_PARM_DESC(rx_napi_weight, "QDMA RX NAPI poll weight (16-64)");
 +
-+static unsigned int tx_napi_weight = 128;
++static unsigned int tx_napi_weight = NAPI_POLL_WEIGHT;
 +module_param(tx_napi_weight, uint, 0644);
-+MODULE_PARM_DESC(tx_napi_weight, "QDMA TX NAPI poll weight (16-256)");
++MODULE_PARM_DESC(tx_napi_weight, "QDMA TX NAPI poll weight (16-64)");
 +
  u32 airoha_rr(void __iomem *base, u32 offset)
  {
  	return readl(base + offset);
-@@ -1240,6 +1263,8 @@
+@@ -1211,6 +1234,9 @@
  	q->buf_size = lro_q ? pp_params.max_len : pp_params.max_len / 2;
  	q->ndesc = ndesc;
- 	netif_napi_add(eth->napi_dev, &q->napi, airoha_qdma_rx_napi_poll);
-+	WRITE_ONCE(q->napi.weight,
-+		   clamp_t(unsigned int, READ_ONCE(rx_napi_weight), 16, 256));
+-	netif_napi_add(eth->napi_dev, &q->napi, airoha_qdma_rx_napi_poll);
++	netif_napi_add_weight(eth->napi_dev, &q->napi,
++			      airoha_qdma_rx_napi_poll,
++			      clamp_t(unsigned int, READ_ONCE(rx_napi_weight),
++				      16, NAPI_POLL_WEIGHT));
  
  	airoha_qdma_wr(qdma, REG_RX_RING_BASE(qid), dma_addr);
  	airoha_qdma_rmw(qdma, REG_RX_RING_SIZE(qid),
@@ -79,12 +82,15 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  		if (err)
  			return err;
  	}
-@@ -1582,6 +1614,8 @@
+@@ -1553,6 +1578,9 @@
  
- 	netif_napi_add_tx(eth->napi_dev, &irq_q->napi,
- 			  airoha_qdma_tx_napi_poll);
-+	WRITE_ONCE(irq_q->napi.weight,
-+		   clamp_t(unsigned int, READ_ONCE(tx_napi_weight), 16, 256));
+-	netif_napi_add_tx(eth->napi_dev, &irq_q->napi,
+-			  airoha_qdma_tx_napi_poll);
++	netif_napi_add_tx_weight(eth->napi_dev, &irq_q->napi,
++				 airoha_qdma_tx_napi_poll,
++				 clamp_t(unsigned int,
++					 READ_ONCE(tx_napi_weight),
++					 16, NAPI_POLL_WEIGHT));
  
  	airoha_qdma_wr(qdma, REG_TX_IRQ_BASE(id), dma_addr);
  	airoha_qdma_rmw(qdma, REG_TX_IRQ_CFG(id), TX_IRQ_DEPTH_MASK,
@@ -105,7 +111,7 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  		if (err)
  			return err;
  	}
-@@ -1613,6 +1648,41 @@
+@@ -1613,6 +1648,43 @@
  	return 0;
  }
  
@@ -113,8 +119,10 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +				unsigned int *rx_weight,
 +				unsigned int *tx_weight)
 +{
-+	*rx_weight = clamp_t(unsigned int, READ_ONCE(rx_napi_weight), 16, 256);
-+	*tx_weight = clamp_t(unsigned int, READ_ONCE(tx_napi_weight), 16, 256);
++	*rx_weight = clamp_t(unsigned int, READ_ONCE(rx_napi_weight),
++			     16, NAPI_POLL_WEIGHT);
++	*tx_weight = clamp_t(unsigned int, READ_ONCE(tx_napi_weight),
++			     16, NAPI_POLL_WEIGHT);
 +}
 +
 +void airoha_eth_set_napi_budget(struct airoha_eth *eth,
@@ -123,8 +131,8 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +{
 +	int i, j;
 +
-+	rx_weight = clamp_t(unsigned int, rx_weight, 16, 256);
-+	tx_weight = clamp_t(unsigned int, tx_weight, 16, 256);
++	rx_weight = clamp_t(unsigned int, rx_weight, 16, NAPI_POLL_WEIGHT);
++	tx_weight = clamp_t(unsigned int, tx_weight, 16, NAPI_POLL_WEIGHT);
 +	WRITE_ONCE(rx_napi_weight, rx_weight);
 +	WRITE_ONCE(tx_napi_weight, tx_weight);
 +
@@ -375,8 +383,8 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +		tx_weight = rx_weight;
 +	else if (ret != 2)
 +		return -EINVAL;
-+	if (rx_weight < 16 || rx_weight > 256 ||
-+	    tx_weight < 16 || tx_weight > 256)
++	if (rx_weight < 16 || rx_weight > NAPI_POLL_WEIGHT ||
++	    tx_weight < 16 || tx_weight > NAPI_POLL_WEIGHT)
 +		return -ERANGE;
 +
 +	airoha_eth_set_napi_budget(ppe->eth, rx_weight, tx_weight);
@@ -396,10 +404,8 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  static const struct file_operations airoha_ppe_debugfs_pon_pbit_fops = {
  	.owner = THIS_MODULE,
  	.open = airoha_ppe_debugfs_pon_pbit_open,
-@@ -402,6 +514,10 @@
+@@ -353,4 +465,8 @@
  			    &airoha_ppe_debugfs_pon_pbit_fops);
- 	debugfs_create_file("lro_state", 0444, ppe->debugfs_dir, ppe,
- 			    &airoha_ppe_debugfs_lro_state_fops);
 +	debugfs_create_file("aging", 0644, ppe->debugfs_dir, ppe,
 +			    &airoha_ppe_debugfs_aging_fops);
 +	debugfs_create_file("napi_budget", 0644, ppe->debugfs_dir, ppe,

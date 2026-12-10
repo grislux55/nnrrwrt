@@ -122,14 +122,14 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  		}
  	}
  
-@@ -1262,6 +1288,7 @@
+@@ -1233,6 +1259,7 @@
  
  	q->buf_size = lro_q ? pp_params.max_len : pp_params.max_len / 2;
  	q->ndesc = ndesc;
 +	INIT_DELAYED_WORK(&q->refill_work, airoha_qdma_rx_refill_work);
- 	netif_napi_add(eth->napi_dev, &q->napi, airoha_qdma_rx_napi_poll);
- 	WRITE_ONCE(q->napi.weight,
- 		   clamp_t(unsigned int, READ_ONCE(rx_napi_weight), 16, 256));
+ 	netif_napi_add_weight(eth->napi_dev, &q->napi,
+ 			      airoha_qdma_rx_napi_poll,
+ 			      clamp_t(unsigned int, READ_ONCE(rx_napi_weight),
 @@ -1975,16 +2002,27 @@
  	if (!test_bit(DEV_STATE_INITIALIZED, &qdma->eth->state))
  		return IRQ_NONE;
