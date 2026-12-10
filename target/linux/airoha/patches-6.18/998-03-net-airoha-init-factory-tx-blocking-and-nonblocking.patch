@@ -1,0 +1,60 @@
+From: grislux55 <jebchou.hg@gmail.com>
+Subject: [PATCH] net: airoha: apply factory AN7581 QDMA TX drop and queue 7 non-blocking defaults
+
+Factory AN7581 qdma_lan.ko and qdma_wan.ko qdma_dev_init() clear the
+MIN_TH/MAX_TH TX-ring blocking bits across all 32 TX rings, enable
+TX_RING_IRQ_BLOCKING_TX_DROP_EN_MASK (bit 2) on TX ring 0, and mark QoS
+queue 7 non-blocking in REG_TXQ_CNGST_QUEUE_NONBLOCKING (0x102c bit 7)
+so high-priority control frames are exempt from dynamic congestion drop.
+
+Program the same defaults in airoha_qdma_hw_init() on AN7581.
+
+Factory modules: XG-040G-MD 7.3.160.1_v002, qdma_lan.ko and qdma_wan.ko
+qdma_dev_init().
+
+Signed-off-by: grislux55 <jebchou.hg@gmail.com>
+---
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
+index 45b3810..675df57 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -2452,7 +2452,15 @@ static int airoha_qdma_hw_init(struct airoha_qdma *qdma)
+ 		else
+ 			airoha_qdma_clear(qdma, REG_TX_RING_BLOCKING(i),
+ 					  TX_RING_IRQ_BLOCKING_CFG_MASK);
++
++		if (airoha_is_7581(qdma->eth))
++			airoha_qdma_clear(qdma, REG_TX_RING_BLOCKING(i),
++					  TX_RING_IRQ_BLOCKING_MIN_TH_TXRING_EN_MASK |
++					  TX_RING_IRQ_BLOCKING_MAX_TH_TXRING_EN_MASK);
+ 	}
++	if (airoha_is_7581(qdma->eth) && qdma->q_tx[0].ndesc)
++		airoha_qdma_set(qdma, REG_TX_RING_BLOCKING(0),
++				TX_RING_IRQ_BLOCKING_TX_DROP_EN_MASK);
+ 
+ 	airoha_qdma_wr(qdma, REG_QDMA_GLOBAL_CFG,
+ 		       FIELD_PREP(GLOBAL_CFG_DMA_PREFERENCE_MASK, 3) |
+@@ -2482,6 +2490,9 @@ static int airoha_qdma_hw_init(struct airoha_qdma *qdma)
+ 
+ 	airoha_qdma_set(qdma, REG_TXQ_CNGST_CFG,
+ 			TXQ_CNGST_DROP_EN | TXQ_CNGST_DEI_DROP_EN);
++	if (airoha_is_7581(qdma->eth))
++		airoha_qdma_set(qdma, REG_TXQ_CNGST_QUEUE_NONBLOCKING,
++				TXQ_CNGST_QUEUE_NONBLOCKING_MASK(7));
+ 	airoha_qdma_init_qos_stats(qdma);
+ 
+ 	return 0;
+diff --git a/drivers/net/ethernet/airoha/airoha_regs.h b/drivers/net/ethernet/airoha/airoha_regs.h
+index e380e80..662f369 100644
+--- a/drivers/net/ethernet/airoha/airoha_regs.h
++++ b/drivers/net/ethernet/airoha/airoha_regs.h
+@@ -853,6 +853,9 @@
+ #define REG_PSE_BUF_USAGE_CFG		0x1028
+ #define PSE_BUF_ESTIMATE_EN_MASK	BIT(29)
+ 
++#define REG_TXQ_CNGST_QUEUE_NONBLOCKING	0x102c
++#define TXQ_CNGST_QUEUE_NONBLOCKING_MASK(_n)	BIT(_n)
++
+ #define REG_CHAN_QOS_MODE(_n)		(0x1040 + ((_n) << 2))
+ #define CHAN_QOS_MODE_MASK(_n)		GENMASK(2 + ((_n) << 2), (_n) << 2)
+ 
