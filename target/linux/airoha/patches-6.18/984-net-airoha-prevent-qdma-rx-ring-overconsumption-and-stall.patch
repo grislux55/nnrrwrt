@@ -26,33 +26,21 @@ page_pool allocation fails under transient memory pressure.
 
 Bound airoha_qdma_rx_process() by q->queued, clear desc->ctrl upon
 consumption, handle and mask RX_NO_CPU_DSCP alongside RX_DONE in
-airoha_irq_handler(), re-arm both interrupts in airoha_qdma_rx_napi_poll()
-only when descriptors are posted, and schedule a delayed NAPI refill retry
-when q->queued reaches zero.
+airoha_irq_handler(), and tier interrupt re-arming in
+airoha_qdma_rx_napi_poll() against the hardware low-watermark threshold
+q->rx_thr: leave RX interrupts masked and schedule delayed refill_work when
+q->queued is zero, re-arm only RX_DONE plus delayed refill_work while
+0 < q->queued <= q->rx_thr so RX_NO_CPU_DSCP cannot spin under transient
+memory pressure, and re-arm both RX_DONE and RX_NO_CPU_DSCP once
+q->queued exceeds q->rx_thr.
 
 Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 ---
---- a/drivers/net/ethernet/airoha/airoha_eth.h
-+++ b/drivers/net/ethernet/airoha/airoha_eth.h
-@@ -15,6 +15,7 @@
- #include <linux/netdevice.h>
- #include <linux/reset.h>
- #include <linux/soc/airoha/airoha_offload.h>
-+#include <linux/workqueue.h>
- #include <net/dsa.h>
- 
- #define AIROHA_MAX_NUM_GDM_PORTS	4
-@@ -224,6 +225,7 @@
- 	bool flushing;
- 
- 	struct napi_struct napi;
-+	struct delayed_work refill_work;
- 	struct page_pool *page_pool;
- 	struct sk_buff *skb;
- 
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
+index 0ce1724..842fb04 100644
 --- a/drivers/net/ethernet/airoha/airoha_eth.c
 +++ b/drivers/net/ethernet/airoha/airoha_eth.c
-@@ -1028,7 +1028,7 @@
+@@ -997,7 +997,7 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
  	int qid = q - &q->qdma->q_rx[0], done = 0;
  	struct airoha_eth *eth = q->qdma->eth;
  
@@ -61,7 +49,7 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  		struct airoha_queue_entry *e = &q->entry[q->tail];
  		struct airoha_qdma_desc *desc = &q->desc[q->tail];
  		u32 hash, reason, msg0, msg1, desc_ctrl;
-@@ -1043,6 +1043,7 @@
+@@ -1012,6 +1012,7 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
  			break;
  
  		dma_rmb();
@@ -69,7 +57,7 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  
  		q->tail = (q->tail + 1) % q->ndesc;
  		q->queued--;
-@@ -1192,6 +1193,18 @@
+@@ -1161,6 +1162,18 @@ free_frag:
  	return done;
  }
  
@@ -88,7 +76,7 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  static int airoha_qdma_rx_napi_poll(struct napi_struct *napi, int budget)
  {
  	struct airoha_queue *q = container_of(napi, struct airoha_queue, napi);
-@@ -1204,16 +1217,29 @@
+@@ -1173,16 +1186,36 @@ static int airoha_qdma_rx_napi_poll(struct napi_struct *napi, int budget)
  
  	if (done < budget && napi_complete(napi)) {
  		struct airoha_qdma *qdma = q->qdma;
@@ -106,11 +94,18 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +
 +		if (qid < RX_DONE_HIGH_OFFSET) {
 +			intr_reg = QDMA_INT_REG_IDX1;
-+			intr_mask = INT_RX1_MASK(BIT(qid));
++			intr_mask = q->queued > q->rx_thr ?
++				    INT_RX1_MASK(BIT(qid)) : BIT(qid);
 +		} else {
 +			intr_reg = QDMA_INT_REG_IDX2;
-+			intr_mask = INT_RX2_MASK(BIT(qid));
++			intr_mask = q->queued > q->rx_thr ?
++				    INT_RX2_MASK(BIT(qid)) :
++				    BIT(qid - RX_DONE_HIGH_OFFSET);
 +		}
++
++		if (unlikely(q->queued <= q->rx_thr))
++			schedule_delayed_work(&q->refill_work,
++					      msecs_to_jiffies(AIROHA_RX_REFILL_DELAY_MS));
  
  		for (i = 0; i < ARRAY_SIZE(qdma->irq_banks); i++) {
  			if (!(BIT(qid) & RX_IRQ_BANK_PIN_MASK(i)))
@@ -122,7 +117,7 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  		}
  	}
  
-@@ -1233,6 +1259,7 @@
+@@ -1232,6 +1265,7 @@ static int airoha_qdma_init_rx_queue(struct airoha_queue *q,
  
  	q->buf_size = lro_q ? pp_params.max_len : pp_params.max_len / 2;
  	q->ndesc = ndesc;
@@ -130,7 +125,15 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  	netif_napi_add_weight(eth->napi_dev, &q->napi,
  			      airoha_qdma_rx_napi_poll,
  			      clamp_t(unsigned int, READ_ONCE(rx_napi_weight),
-@@ -1975,16 +2002,27 @@
+@@ -1243,6 +1277,7 @@ static int airoha_qdma_init_rx_queue(struct airoha_queue *q,
+ 			FIELD_PREP(RX_RING_SIZE_MASK, ndesc));
+ 
+ 	thr = clamp(ndesc >> 3, 1, 32);
++	q->rx_thr = thr;
+ 	airoha_qdma_rmw(qdma, REG_RX_RING_SIZE(qid), RX_RING_THR_MASK,
+ 			FIELD_PREP(RX_RING_THR_MASK, thr));
+ 	airoha_qdma_rmw(qdma, REG_RX_DMA_IDX(qid), RX_RING_DMA_IDX_MASK,
+@@ -1949,16 +1984,27 @@ static irqreturn_t airoha_irq_handler(int irq, void *dev_instance)
  	if (!test_bit(DEV_STATE_INITIALIZED, &qdma->eth->state))
  		return IRQ_NONE;
  
@@ -140,17 +143,15 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  	if (rx_intr1) {
 -		airoha_qdma_irq_disable(irq_bank, QDMA_INT_REG_IDX1, rx_intr1);
 -		rx_intr_mask |= rx_intr1;
--	}
--
--	rx_intr2 = intr[2] & RX_DONE_HIGH_INT_MASK;
 +		u32 qmask = (rx_intr1 & RX_DONE_LOW_INT_MASK) |
 +			    (rx_intr1 >> RX_NO_CPU_DSCP_LOW_OFFSET);
 +
 +		airoha_qdma_irq_disable(irq_bank, QDMA_INT_REG_IDX1,
 +					INT_RX1_MASK(qmask));
 +		rx_intr_mask |= qmask;
-+	}
-+
+ 	}
+ 
+-	rx_intr2 = intr[2] & RX_DONE_HIGH_INT_MASK;
 +	rx_intr2 = intr[2] & (RX_DONE_HIGH_INT_MASK |
 +			      RX_NO_CPU_DSCP_HIGH_INT_MASK);
  	if (rx_intr2) {
@@ -166,7 +167,7 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  	}
  
  	for (i = 0; rx_intr_mask && i < ARRAY_SIZE(qdma->q_rx); i++) {
-@@ -2100,6 +2138,7 @@
+@@ -2073,6 +2119,7 @@ static void airoha_qdma_cleanup(struct airoha_eth *eth,
  		if (!qdma->q_rx[i].ndesc)
  			continue;
  
@@ -174,11 +175,37 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  		netif_napi_del(&qdma->q_rx[i].napi);
  		airoha_qdma_cleanup_rx_queue(&qdma->q_rx[i]);
  		if (qdma->q_rx[i].page_pool) {
-@@ -2201,6 +2240,7 @@
+@@ -2174,6 +2221,7 @@ static void airoha_qdma_stop_napi(struct airoha_qdma *qdma)
  			continue;
  
  		napi_disable(&qdma->q_rx[i].napi);
 +		cancel_delayed_work_sync(&qdma->q_rx[i].refill_work);
  	}
  }
+ 
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.h b/drivers/net/ethernet/airoha/airoha_eth.h
+index d1565dd..940b4ad 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -15,6 +15,7 @@
+ #include <linux/netdevice.h>
+ #include <linux/reset.h>
+ #include <linux/soc/airoha/airoha_offload.h>
++#include <linux/workqueue.h>
+ #include <net/dsa.h>
+ 
+ #define AIROHA_MAX_NUM_GDM_PORTS	4
+@@ -221,11 +222,13 @@ struct airoha_queue {
+ 	int queued;
+ 	int ndesc;
+ 	int free_thr;
++	int rx_thr;
+ 	int buf_size;
+ 	bool txq_stopped;
+ 	bool flushing;
+ 
+ 	struct napi_struct napi;
++	struct delayed_work refill_work;
+ 	struct page_pool *page_pool;
+ 	struct sk_buff *skb;
  
