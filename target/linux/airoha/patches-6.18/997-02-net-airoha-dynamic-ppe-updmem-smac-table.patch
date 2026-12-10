@@ -50,7 +50,25 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  
 --- a/drivers/net/ethernet/airoha/airoha_ppe.c
 +++ b/drivers/net/ethernet/airoha/airoha_ppe.c
-@@ -558,12 +558,133 @@
+@@ -263,6 +263,8 @@
+ 		airoha_ppe_program_bind_rate(eth, i, l2b, l3);
+ }
+ 
++static void airoha_ppe_replay_upd_mem(struct airoha_ppe *ppe);
++
+ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
+ {
+ 	u32 sram_ppe_num_data_entries = PPE_SRAM_NUM_ENTRIES, sram_num_entries;
+@@ -349,6 +351,8 @@
+ 			airoha_ppe_set_xmit_frame_size(dev);
+ 		}
+ 	}
++
++	airoha_ppe_replay_upd_mem(ppe);
+ }
+ 
+ static void airoha_ppe_flow_mangle_eth(const struct flow_action_entry *act, void *eth)
+@@ -558,12 +562,152 @@
  	return 0;
  }
  
@@ -89,6 +107,25 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +	}
 +
 +	return 0;
++}
++
++static void airoha_ppe_replay_upd_mem(struct airoha_ppe *ppe)
++{
++	struct airoha_eth *eth = ppe->eth;
++	int i, err;
++
++	spin_lock_bh(&ppe->smac_lock);
++	for (i = 0; i < AIROHA_PPE_SMAC_NUM; i++) {
++		if (!ppe->smac_table[i].valid)
++			continue;
++
++		err = airoha_ppe_write_upd_mem(eth, i, ppe->smac_table[i].addr);
++		if (err)
++			dev_warn_ratelimited(eth->dev,
++					     "PPE UPDMEM replay timed out for slot %d: %d\n",
++					     i, err);
++	}
++	spin_unlock_bh(&ppe->smac_lock);
 +}
 +
 +static void airoha_ppe_put_smac_id(struct airoha_ppe *ppe, u8 slot)

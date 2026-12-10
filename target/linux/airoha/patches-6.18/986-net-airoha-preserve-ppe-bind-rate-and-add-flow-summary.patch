@@ -48,12 +48,12 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  		 "PPE TCP FIN entry aging delta in seconds");
  
 +static unsigned int ppe_bind_rate_l2b = 0x1e;
-+module_param(ppe_bind_rate_l2b, uint, 0644);
++module_param(ppe_bind_rate_l2b, uint, 0444);
 +MODULE_PARM_DESC(ppe_bind_rate_l2b,
 +		 "PPE L2 bridge bind rate threshold in packets per second");
 +
 +static unsigned int ppe_bind_rate_l3 = 0x1e;
-+module_param(ppe_bind_rate_l3, uint, 0644);
++module_param(ppe_bind_rate_l3, uint, 0444);
 +MODULE_PARM_DESC(ppe_bind_rate_l3,
 +		 "PPE L3 bind rate threshold in packets per second");
 +
@@ -132,7 +132,7 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  
  		airoha_fe_wr(eth, REG_PPE_HASH_SEED(i), PPE_HASH_SEED);
  		airoha_fe_clear(eth, REG_PPE_PPE_FLOW_CFG(i),
-@@ -1096,6 +1149,77 @@
+@@ -1096,6 +1149,82 @@
  	}
  }
  
@@ -151,6 +151,7 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +	rhashtable_walk_start(&iter);
 +	while ((e = rhashtable_walk_next(&iter))) {
 +		u32 ib1, pkt_type, state;
++		u16 hash;
 +
 +		if (IS_ERR(e))
 +			continue;
@@ -181,7 +182,11 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +		}
 +
 +		sum->total++;
-+		ib1 = READ_ONCE(e->data.ib1);
++		spin_lock_bh(&ppe_lock);
++		ib1 = e->data.ib1;
++		hash = e->hash;
++		spin_unlock_bh(&ppe_lock);
++
 +		pkt_type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, ib1);
 +		if (pkt_type == PPE_PKT_TYPE_BRIDGE)
 +			sum->l2b++;
@@ -190,7 +195,7 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +		else
 +			sum->ipv4++;
 +
-+		if (READ_ONCE(e->hash) == 0xffff) {
++		if (hash == 0xffff) {
 +			sum->unbind++;
 +		} else {
 +			state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, ib1);

@@ -41,12 +41,12 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  static DEFINE_SPINLOCK(ppe_lock);
  
 +bool airoha_pon_pbit_offload = true;
-+module_param_named(pon_pbit_offload, airoha_pon_pbit_offload, bool, 0644);
++module_param_named(pon_pbit_offload, airoha_pon_pbit_offload, bool, 0444);
 +MODULE_PARM_DESC(pon_pbit_offload,
 +		 "Use VLAN egress PCP to select PON GEM/T-CONT in PPE offload");
 +
 +bool airoha_pon_pbit_ib2_pcp;
-+module_param_named(pon_pbit_ib2_pcp, airoha_pon_pbit_ib2_pcp, bool, 0644);
++module_param_named(pon_pbit_ib2_pcp, airoha_pon_pbit_ib2_pcp, bool, 0444);
 +MODULE_PARM_DESC(pon_pbit_ib2_pcp,
 +		 "Set IB2_PCP bit in PPE FOE entries when VLAN PCP is non-zero");
 +
@@ -58,7 +58,7 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  	 */
  	vlan_id = data->vlan.num ?
 -		data->vlan.hdr[data->vlan.num - 1].id : AIROHA_PON_VID_ANY;
-+		data->vlan.hdr[data->vlan.num - 1].id & VLAN_VID_MASK :
++		data->vlan.hdr[0].id & VLAN_VID_MASK :
 +		AIROHA_PON_VID_ANY;
  	if (!data->vlan.num) {
  		tag = airoha_ppe_pon_lookup_tag(table, vlan_id, 0);
@@ -71,7 +71,7 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 -	 * Offload is valid when all eight P-bits resolve to one GEM/T-CONT;
 -	 * split mappings retain per-packet classification on the software path.
 +	if (READ_ONCE(airoha_pon_pbit_offload)) {
-+		pbit = data->vlan.hdr[data->vlan.num - 1].prio & 0x7;
++		pbit = data->vlan.hdr[0].prio & 0x7;
 +		tag = airoha_ppe_pon_lookup_tag(table, vlan_id, pbit);
 +		if (!(tag & AIROHA_PON_QDMA_VALID))
 +			return -EOPNOTSUPP;
@@ -237,6 +237,15 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  	union {
  		struct {
  			struct dst_entry *dst_cache;
+@@ -192,7 +193,7 @@
+ 	unsigned long				flags;
+ 	u16					type;
+ 	u32					timeout;
+-	u32					priority;
++	u32					priority[FLOW_OFFLOAD_DIR_MAX];
+ 	struct rcu_head				rcu_head;
+ };
+ 
 @@ -214,6 +215,7 @@
  			struct {
  				u16		id;
@@ -269,7 +278,25 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  #include <net/netfilter/nf_flow_table.h>
  #include <net/netfilter/nf_tables.h>
  #include <net/netfilter/nf_conntrack.h>
-@@ -748,12 +751,35 @@
+@@ -704,7 +707,7 @@
+ 	    flow_offload_eth_dst(net, flow, dir, flow_rule) < 0)
+ 		return -1;
+ 
+-	if (flow->priority) {
++	if (flow->priority[dir]) {
+ 		struct flow_action_entry *entry;
+ 
+ 		entry = flow_action_entry_next(flow_rule);
+@@ -712,7 +715,7 @@
+ 			return -1;
+ 
+ 		entry->id = FLOW_ACTION_PRIORITY;
+-		entry->priority = flow->priority;
++		entry->priority = flow->priority[dir];
+ 	}
+ 
+ 	tuple = &flow->tuplehash[dir].tuple;
+@@ -748,12 +751,36 @@
  			entry->id = FLOW_ACTION_PPPOE_PUSH;
  			entry->pppoe.sid = other_tuple->encap[i].id;
  			break;
@@ -285,10 +312,11 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +			if (!other_tuple->encap_ifindex[i])
 +				break;
 +
-+			if (flow->priority)
-+				skprio = flow->priority;
-+			else if (tuple->l3proto == NFPROTO_IPV4 &&
-+				 READ_ONCE(net->ipv4.sysctl_ip_fwd_update_priority))
++			if (flow->priority[dir])
++				skprio = flow->priority[dir];
++			else if ((tuple->l3proto == NFPROTO_IPV4 &&
++				  READ_ONCE(net->ipv4.sysctl_ip_fwd_update_priority)) ||
++				 tuple->l3proto == NFPROTO_IPV6)
 +				skprio = rt_tos2priority(FIELD_PREP(INET_DSCP_MASK,
 +								    tuple->dscp));
 +
@@ -365,3 +393,38 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  		if (info.ingress_vlans & BIT(i))
  			th[!dir].tuple.in_vlan_ingress |= BIT(j);
  		j++;
+--- a/net/netfilter/nf_flow_table_ip.c
++++ b/net/netfilter/nf_flow_table_ip.c
+@@ -425,8 +425,8 @@
+ 	skb_clear_tstamp(skb);
+ 
+ 	/* As ip_forward() does for the packets the flow did not take. */
+-	if (flow->priority)
+-		skb->priority = flow->priority;
++	if (flow->priority[dir])
++		skb->priority = flow->priority[dir];
+ 	else if (READ_ONCE(dev_net(skb->dev)->ipv4.sysctl_ip_fwd_update_priority))
+ 		skb->priority = rt_tos2priority(iph->tos);
+ 
+@@ -725,8 +725,8 @@
+ 	ip6h->hop_limit--;
+ 	skb_clear_tstamp(skb);
+ 
+-	if (flow->priority)
+-		skb->priority = flow->priority;
++	if (flow->priority[dir])
++		skb->priority = flow->priority[dir];
+ 
+ 	if (flow_table->flags & NF_FLOWTABLE_COUNTER)
+ 		nf_ct_acct_update(flow->ct, tuplehash->tuple.dir, skb->len);
+--- a/net/netfilter/nft_flow_offload.c
++++ b/net/netfilter/nft_flow_offload.c
+@@ -169,7 +169,7 @@
+ 	if (tcph)
+ 		flow_offload_ct_tcp(ct);
+ 
+-	flow->priority = nft_flow_offload_priority(pkt);
++	flow->priority[dir] = nft_flow_offload_priority(pkt);
+ 
+ 	__set_bit(NF_FLOW_HW_BIDIRECTIONAL, &flow->flags);
+ 	ret = flow_offload_add(flowtable, flow);

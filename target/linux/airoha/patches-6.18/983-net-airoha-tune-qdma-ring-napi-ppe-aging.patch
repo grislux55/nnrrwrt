@@ -37,11 +37,11 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
 +		 "QDMA TX queue descriptor ring size (256-4096)");
 +
 +static unsigned int rx_napi_weight = NAPI_POLL_WEIGHT;
-+module_param(rx_napi_weight, uint, 0644);
++module_param(rx_napi_weight, uint, 0444);
 +MODULE_PARM_DESC(rx_napi_weight, "QDMA RX NAPI poll weight (16-64)");
 +
 +static unsigned int tx_napi_weight = NAPI_POLL_WEIGHT;
-+module_param(tx_napi_weight, uint, 0644);
++module_param(tx_napi_weight, uint, 0444);
 +MODULE_PARM_DESC(tx_napi_weight, "QDMA TX NAPI poll weight (16-64)");
 +
  u32 airoha_rr(void __iomem *base, u32 offset)
@@ -204,20 +204,20 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  		 "Set IB2_PCP bit in PPE FOE entries when VLAN PCP is non-zero");
  
 +static unsigned int ppe_age_non_l4 = 15;
-+module_param(ppe_age_non_l4, uint, 0644);
++module_param(ppe_age_non_l4, uint, 0444);
 +MODULE_PARM_DESC(ppe_age_non_l4,
 +		 "PPE non-L4 entry aging delta in seconds");
 +
 +static unsigned int ppe_age_udp = 60;
-+module_param(ppe_age_udp, uint, 0644);
++module_param(ppe_age_udp, uint, 0444);
 +MODULE_PARM_DESC(ppe_age_udp, "PPE UDP entry aging delta in seconds");
 +
 +static unsigned int ppe_age_tcp = 60;
-+module_param(ppe_age_tcp, uint, 0644);
++module_param(ppe_age_tcp, uint, 0444);
 +MODULE_PARM_DESC(ppe_age_tcp, "PPE TCP entry aging delta in seconds");
 +
 +static unsigned int ppe_age_tcp_fin = 5;
-+module_param(ppe_age_tcp_fin, uint, 0644);
++module_param(ppe_age_tcp_fin, uint, 0444);
 +MODULE_PARM_DESC(ppe_age_tcp_fin,
 +		 "PPE TCP FIN entry aging delta in seconds");
 +

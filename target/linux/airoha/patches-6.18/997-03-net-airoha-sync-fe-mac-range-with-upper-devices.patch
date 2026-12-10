@@ -60,7 +60,7 @@ Signed-off-by: grislux55 <jebchou.hg@gmail.com>
  #include <linux/u64_stats_sync.h>
  #include <net/dst_metadata.h>
 @@ -47,6 +52,12 @@ static unsigned int tx_napi_weight = NAP
- module_param(tx_napi_weight, uint, 0644);
+ module_param(tx_napi_weight, uint, 0444);
  MODULE_PARM_DESC(tx_napi_weight, "QDMA TX NAPI poll weight (16-64)");
  
 +static char fe_mac_sync_wan_dev[IFNAMSIZ];
