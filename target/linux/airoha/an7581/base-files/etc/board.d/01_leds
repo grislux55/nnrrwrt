@@ -29,6 +29,8 @@ gemtek,xg2010g)
 	ucidef_set_led_netdev "lan4-green" "lan4" "green:lan-4" "lan4" "link_1000 tx rx"
 	;;
 nokia,xg-040g-md-ubi)
+	variant="standard"
+	[ -f /proc/device-tree/variant ] && variant="$(tr -d '\0' < /proc/device-tree/variant)"
 	ucidef_set_led_default "power" "power" "green:power" "1"
 	_ucidef_set_led_trigger "power" "power" "green:power" "default-on"
 	_ucidef_set_led_trigger "pon" "pon" "green:wan" "pon0-registration"
@@ -38,7 +40,9 @@ nokia,xg-040g-md-ubi)
 	ucidef_set_led_netdev "lan2" "lan2" "mt7530-0:0a:green:lan-2" "lan2" "link tx rx"
 	ucidef_set_led_netdev "lan3" "lan3" "mt7530-0:0b:green:lan-3" "lan3" "link tx rx"
 	ucidef_set_led_netdev "lan4" "lan4" "mt7530-0:0c:green:lan-4" "lan4" "link tx rx"
-	ucidef_set_led_usbport "usb1" "USB 1" "green:usb-1" "usb1-port1" "usb2-port1"
+	if [ "$variant" != "usb-sfp" ]; then
+		ucidef_set_led_usbport "usb1" "USB 1" "green:usb-1" "usb1-port1" "usb2-port1"
+	fi
 	ucidef_set_led_usbport "usb2" "USB 2" "green:usb-2" "usb3-port1" "usb4-port1"
 	;;
 nokia,xg-040g-tf-ubi)

@@ -14,7 +14,7 @@ Use authorized network access and device identities. Follow local laws, regulati
 
 | Repository | Feed / Role | Description |
 | --- | --- | --- |
-| [`grislux55/nnrrwrt`](https://github.com/grislux55/nnrrwrt) | Main Build Tree | ImmortalWrt build system, Linux 6.18 Airoha PPE/QDMA/LRO/P-bit kernel patches, Nokia XG-040G-MD profiles, NNRRWrt defaults, and 4-stage CI/Release workflow |
+| [`grislux55/nnrrwrt`](https://github.com/grislux55/nnrrwrt) | Main Build Tree | ImmortalWrt build system, Linux 6.18 Airoha PPE/QDMA/P-bit kernel patches, Nokia XG-040G-MD profiles, NNRRWrt defaults, and 4-stage CI/Release workflow |
 | [`grislux55/nnrrwrt-drivers`](https://github.com/grislux55/nnrrwrt-drivers) | `nnrrwrt_drivers` | Airoha AN7581/AN7583 xPON MAC (`kmod-airoha-xpon` with `pon0-*` LED trigger state replay) and optical frontend (`EN7572`, `GN28L95`, `UX3363`) kernel modules & firmware |
 | [`grislux55/nnrrwrt-packages`](https://github.com/grislux55/nnrrwrt-packages) | `nnrrwrt_packages` | Rust OMCI/OAM daemon (`airoha-pond`), `ponctl`, `airoha-pon-debug`, isolated TR-069 CWMP sandbox (`airoha-tr069-fake` + LuCI), `luci-app-nnrrwrt-dashboard`, `luci-app-pon`, and `luci-app-iptv` |
 | [`pbs05/an758x-stock2ubi`](https://github.com/pbs05/an758x-stock2ubi) | Upstream Tool | Stock flash backup and in-place UBI layout migration utility |
@@ -22,7 +22,7 @@ Use authorized network access and device identities. Follow local laws, regulati
 
 ## Features (Nokia XG-040G-MD Profile)
 
-- **Hardware Offload & Long-Haul QDMA Stability**: Enables Airoha PPE hardware flow offloading (`FLOW_STATS`, tunable `bind_rate`), PON multi-GEM P-bit offload, shared-QDMA hardware LRO across WAN (`pon0`) and 2.5GbE LAN (`lan1`), EIP-93 hardware crypto + ARM64 NEON AES, RPS/XPS + `irqbalance`, TCP BBR, FullCone NAT, and QDMA RX ring anti-stall / full 32-queue IRQ binding fixes.
+- **Hardware Offload & Long-Haul QDMA Stability**: Enables Airoha PPE hardware flow offloading (`FLOW_STATS`, tunable `bind_rate`), PON multi-GEM P-bit offload, EIP-93 hardware crypto + ARM64 NEON AES, static 4-core QDMA/PON IRQ affinity + RPS/XPS, configurable TCP BBR, FullCone NAT, and QDMA RX ring anti-stall / full 32-queue IRQ binding fixes.
 - **Flexible Topologies & IPTV Isolation**: Out-of-the-box Optical Main Router (`pon0` WAN + `br-lan` `192.168.1.1/24`), Transparent Optical Bridge, and Bypass Relay support, with `firewall4` bridge flowtable exclusions protecting `br-iptv`.
 - **Dual-Stack OMCI & Isolated TR-069 Sandbox**: `airoha-pond` parses dual-stack OMCI management channel MEs (`ME 134/136/340/347`), paired with `airoha-tr069-fake` running inside an isolated `netifd`/`firewall4` routing table and virtual CWMP data model.
 - **Optical Gateway Dashboard, 10-LED Control & UBI Backup**: Ships with `luci-app-nnrrwrt-dashboard` (`admin/dashboard`), 10-LED LuCI control (`power`, `pon`, `los`, `internet`, `lan1..lan4`, `usb1..usb2`), read-only 5-volume UBI archive export (`bosa`, `ri`, `fip`, `ubootenv`, `ubootenv2`), and disabled autostart for unconfigured Tailscale/DDNS services.

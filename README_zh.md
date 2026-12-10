@@ -14,7 +14,7 @@
 
 | 仓库 | Feed / 定位 | 职责说明 |
 | --- | --- | --- |
-| [`grislux55/nnrrwrt`](https://github.com/grislux55/nnrrwrt) | 主固件构建仓 | ImmortalWrt 构建框架、Linux 6.18 Airoha PPE/QDMA/LRO/P-bit 内核补丁、Nokia XG-040G-MD 配置、系统安全默认策略与四段式 CI/Release 工作流 |
+| [`grislux55/nnrrwrt`](https://github.com/grislux55/nnrrwrt) | 主固件构建仓 | ImmortalWrt 构建框架、Linux 6.18 Airoha PPE/QDMA/P-bit 内核补丁、Nokia XG-040G-MD 配置、系统安全默认策略与四段式 CI/Release 工作流 |
 | [`grislux55/nnrrwrt-drivers`](https://github.com/grislux55/nnrrwrt-drivers) | `nnrrwrt_drivers` | Airoha AN7581/AN7583 xPON MAC 控制器（`kmod-airoha-xpon`，支持 `pon0-*` LED 触发器状态重放）与光前端（`EN7572` / `GN28L95` / `UX3363`）内核驱动及微码 |
 | [`grislux55/nnrrwrt-packages`](https://github.com/grislux55/nnrrwrt-packages) | `nnrrwrt_packages` | Rust OMCI/OAM 协议守护进程（`airoha-pond`）、`ponctl`、`airoha-pon-debug`、双栈隔离 TR-069 CWMP 沙盒（`airoha-tr069-fake` + LuCI）、网关仪表盘 `luci-app-nnrrwrt-dashboard`、`luci-app-pon` 与 `luci-app-iptv` |
 | [`pbs05/an758x-stock2ubi`](https://github.com/pbs05/an758x-stock2ubi) | 上游迁入工具 | 原厂闪存备份与免拆原位迁入 UBI 布局工具 |
@@ -22,7 +22,7 @@
 
 ## 功能特性（Nokia XG-040G-MD 配置）
 
-- **硬件流卸载与长时运行稳定性**：默认启用 Airoha PPE 硬件流表卸载（开启 `FLOW_STATS` 与可调 `bind_rate`）、PON 多 GEM 动态 P-bit 硬件元数据卸载、WAN (`pon0`) 与 2.5GbE LAN (`lan1`) 共享 QDMA 硬件 LRO、EIP-93 硬件加解密 + ARM64 NEON AES、RPS/XPS + `irqbalance`、TCP BBR 与 FullCone NAT；内建 QDMA RX 环过消费/空环恢复与全 32 队列 IRQ Bank 绑定修复，修复高负载长时运行下行断流。
+- **硬件流卸载与长时运行稳定性**：默认启用 Airoha PPE 硬件流表卸载（开启 `FLOW_STATS` 与可调 `bind_rate`）、PON 多 GEM 动态 P-bit 硬件元数据卸载、EIP-93 硬件加解密 + ARM64 NEON AES、QDMA/PON 静态 4 核 IRQ 亲和绑定 + RPS/XPS、可配置 TCP BBR 与 FullCone NAT；内建 QDMA RX 环过消费/空环恢复与全 32 队列 IRQ Bank 绑定修复，修复高负载长时运行下行断流。
 - **三种标准组网与 IPTV 边界隔离**：默认采用光猫主路由（`pon0` WAN + `br-lan` `192.168.1.1/24`），支持透明光猫桥接与旁路中继模式，并在 `firewall4` 桥接流表中排除隔离网桥 `br-iptv`。
 - **双栈 OMCI 通道与隔离态 TR-069 沙盒**：`airoha-pond` 解析双栈管理通道（`ME 134/136/340/347`），配合 `airoha-tr069-fake` 在独立路由表与防火墙区域内运行持久化虚拟 CWMP 模型并输出 `/tmp` 环形脱敏审计日志。
 - **网关仪表盘、10 颗 LED 控制与 UBI 备份**：内置 `luci-app-nnrrwrt-dashboard` 实时首页总览、10 颗物理 LED LuCI 管控（含 EN8811H PHY `LED0` 驱动的 `LAN1` 2.5G 灯与保配置升级自动回填）、关键五卷（`bosa`/`ri`/`fip`/`ubootenv`/`ubootenv2`）只读 `.tar.gz` 备份，并在未配置时停用 Tailscale / DDNS 自启后台进程。

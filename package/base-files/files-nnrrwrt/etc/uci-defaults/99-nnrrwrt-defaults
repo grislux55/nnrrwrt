@@ -26,17 +26,6 @@ case "$cur_zonename:$cur_timezone" in
 		;;
 esac
 
-if [ -f /etc/config/irqbalance ]; then
-	irqb_init="$(uci -q get irqbalance.irqbalance.nnrrwrt_init || true)"
-	if [ "$irqb_init" != "1" ]; then
-		cur_irqb="$(uci -q get irqbalance.irqbalance.enabled || true)"
-		if [ "${cur_irqb:-0}" = "0" ]; then
-			uci set irqbalance.irqbalance.enabled='1'
-		fi
-		uci set irqbalance.irqbalance.nnrrwrt_init='1'
-	fi
-fi
-
 if [ -f /etc/config/uhttpd ]; then
 	cur_cn="$(uci -q get uhttpd.defaults.commonname || true)"
 	case "$cur_cn" in
@@ -224,7 +213,6 @@ disable_unconfigured_ddns() {
 backfill_board_leds
 
 uci commit system
-[ -f /etc/config/irqbalance ] && uci commit irqbalance
 [ -f /etc/config/uhttpd ] && uci commit uhttpd
 disable_unconfigured_tailscale
 disable_unconfigured_ddns
