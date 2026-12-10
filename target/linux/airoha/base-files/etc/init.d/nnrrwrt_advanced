@@ -3,16 +3,12 @@
 #
 # Apply /etc/config/nnrrwrt_advanced.
 #
-# throttle_temp  Temperature in degrees Celsius of the passive trips of the CPU
-#                thermal zones. It is written to the trip_point_N_temp files at
-#                every start and reload and takes effect at once.
-# dying_gasp     0 puts dying_gasp=0 on the airoha-xpon line of
-#                /etc/modules.conf. The module reads the parameter when it
-#                loads, so a change takes effect at the next boot.
-# crashlog_keep  Read by /etc/init.d/crashlog at boot.
-# tcp_congestion_control
-#                TCP congestion control algorithm written to
-#                /proc/sys/net/ipv4/tcp_congestion_control at start and reload.
+# throttle_temp          Temperature in degrees Celsius of the passive trips of
+#                        the CPU thermal zones. Written to trip_point_N_temp at
+#                        start and reload and takes effect at once.
+# tcp_congestion_control TCP congestion control algorithm written to
+#                        /proc/sys/net/ipv4/tcp_congestion_control at start and
+#                        reload.
 #
 
 # shellcheck disable=SC2034
@@ -21,33 +17,10 @@ START=19
 USE_PROCD=1
 
 THERMAL_DIR="/sys/class/thermal"
-MODULES_CONF="/etc/modules.conf"
 TCP_CONG_FILE="/proc/sys/net/ipv4/tcp_congestion_control"
 TCP_CONG_AVAIL_FILE="/proc/sys/net/ipv4/tcp_available_congestion_control"
 THROTTLE_MIN=60
 THROTTLE_MAX=110
-
-# Rewrite the airoha-xpon line: drop dying_gasp=, add dying_gasp=0 when off=1.
-XPON_AWK='
-$1 == "options" && $2 == "airoha-xpon" && $0 !~ /#/ {
-	line = "options airoha-xpon"
-	for (i = 3; i <= NF; i++)
-		if ($i !~ /^dying_gasp=/)
-			line = line " " $i
-	if (off == 1 && !done) {
-		line = line " dying_gasp=0"
-		done = 1
-	}
-	if (line != "options airoha-xpon")
-		print line
-	next
-}
-{ print }
-END {
-	if (off == 1 && !done)
-		print "options airoha-xpon dying_gasp=0"
-}
-'
 
 log_warn() {
 	logger -t nnrrwrt_advanced -p daemon.warn "$*"
@@ -83,23 +56,6 @@ apply_throttle_temp() {
 				log_warn "cannot write $file"
 		done
 	done
-}
-
-apply_dying_gasp() {
-	local enabled="$1" off=0 tmp
-
-	[ "$enabled" -eq 1 ] || off=1
-	[ -e "$MODULES_CONF" ] || [ "$off" -eq 1 ] || return 0
-
-	tmp="$(mktemp /tmp/nnrrwrt_advanced.XXXXXX)" || return 0
-	{ [ -f "$MODULES_CONF" ] && cat "$MODULES_CONF"; true; } |
-		awk -v off="$off" "$XPON_AWK" > "$tmp"
-
-	if [ ! -e "$MODULES_CONF" ] ||
-	   [ "$(cat "$tmp")" != "$(cat "$MODULES_CONF")" ]; then
-		cat "$tmp" > "$MODULES_CONF" || log_warn "cannot write $MODULES_CONF"
-	fi
-	rm -f "$tmp"
 }
 
 is_tcp_cong_name() {
@@ -144,16 +100,14 @@ apply_tcp_cong() {
 }
 
 apply_config() {
-	local throttle_temp dying_gasp tcp_cong
+	local throttle_temp tcp_cong
 
 	config_load nnrrwrt_advanced
 	config_get throttle_temp main throttle_temp 95
-	config_get_bool dying_gasp main dying_gasp 1
 	config_get tcp_cong main tcp_congestion_control
 	[ -n "$tcp_cong" ] || config_get tcp_cong main tcp_cong bbr
 
 	apply_throttle_temp "$throttle_temp"
-	apply_dying_gasp "$dying_gasp"
 	apply_tcp_cong "$tcp_cong"
 }
 

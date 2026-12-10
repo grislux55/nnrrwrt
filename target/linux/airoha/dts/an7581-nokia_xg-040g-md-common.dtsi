@@ -104,18 +104,6 @@
 		regulator-name = "usb2-vbus";
 	};
 
-	reserved-memory {
-		/* Kernel log of the previous boot; the content survives a warm reset. */
-		ramoops@86f00000 {
-			no-map;
-			compatible = "ramoops";
-			reg = <0x0 0x86f00000 0x0 0x100000>;
-			record-size = <0x20000>;
-			console-size = <0x40000>;
-			ecc-size = <16>;
-		};
-	};
-
 	/*
 	 * The port power switches report over-current on GPIO21 and GPIO22.
 	 * These nodes own the VBUS regulators, the xHCI nodes carry no
@@ -222,21 +210,6 @@
 			};
 		};
 	};
-};
-
-&xpon_mac {
-	/*
-	 * SPI 34 reports a supply drop. The driver then drives the listed
-	 * lines low, which switches both USB VBUS outputs off and holds the
-	 * EN8811H in reset, and sends the dying-gasp message.
-	 */
-	interrupts = <GIC_SPI 42 IRQ_TYPE_LEVEL_HIGH>,
-		     <GIC_SPI 43 IRQ_TYPE_LEVEL_HIGH>,
-		     <GIC_SPI 34 IRQ_TYPE_LEVEL_HIGH>;
-	interrupt-names = "mac", "phy", "dying-gasp";
-	airoha,dying-gasp-shed-gpios = <&en7581_pinctrl 23 GPIO_ACTIVE_LOW>,
-				       <&en7581_pinctrl 25 GPIO_ACTIVE_LOW>,
-				       <&en7581_pinctrl 31 GPIO_ACTIVE_LOW>;
 };
 
 &switch {

@@ -1,0 +1,52 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Remove retired dying_gasp and crashlog settings left over from v2.0.x
+# sysupgrade backups so kmodloader does not pass unknown parameters to
+# airoha-xpon.ko.
+#
+
+MODULES_CONF="/etc/modules.conf"
+CLEAN_AWK='
+$1 == "options" && $2 == "airoha-xpon" && $0 !~ /#/ {
+	line = "options airoha-xpon"
+	for (i = 3; i <= NF; i++)
+		if ($i !~ /^dying_gasp=/)
+			line = line " " $i
+	if (line != "options airoha-xpon")
+		print line
+	next
+}
+{ print }
+'
+
+if [ -f "$MODULES_CONF" ] && grep -q 'dying_gasp=' "$MODULES_CONF" 2>/dev/null; then
+	tmp="$(mktemp /tmp/nnrrwrt-cleanup.XXXXXX)" || tmp=""
+	if [ -n "$tmp" ]; then
+		awk "$CLEAN_AWK" "$MODULES_CONF" > "$tmp"
+		if [ "$(cat "$tmp")" != "$(cat "$MODULES_CONF")" ]; then
+			cat "$tmp" > "$MODULES_CONF" || true
+			# kmodloader ran before uci-defaults; retry loading airoha-xpon if
+			# the removed parameter blocked it during boot.
+			if [ ! -d /sys/module/airoha_xpon ] && [ -x /sbin/kmodloader ]; then
+				/sbin/kmodloader >/dev/null 2>&1 || true
+			fi
+		fi
+		rm -f "$tmp"
+	fi
+fi
+
+if [ -f /etc/config/nnrrwrt_advanced ]; then
+	dirty=0
+	if uci -q get nnrrwrt_advanced.main.dying_gasp >/dev/null 2>&1; then
+		uci -q delete nnrrwrt_advanced.main.dying_gasp || true
+		dirty=1
+	fi
+	if uci -q get nnrrwrt_advanced.main.crashlog_keep >/dev/null 2>&1; then
+		uci -q delete nnrrwrt_advanced.main.crashlog_keep || true
+		dirty=1
+	fi
+	[ "$dirty" -eq 1 ] && uci -q commit nnrrwrt_advanced || true
+fi
+
+exit 0
