@@ -61,10 +61,6 @@ seed_qdma_irq_affinity() {
 	if [ -n "$pon_irq" ] && [ -w "/proc/irq/$pon_irq/smp_affinity_list" ] && [ "$(cat "/proc/irq/$pon_irq/effective_affinity_list" 2>/dev/null)" = "0" ]; then
 		printf '1\n' > "/proc/irq/$pon_irq/smp_affinity_list" 2>/dev/null || true
 	fi
-
-	if [ "$(cat /sys/class/net/eth0/queues/rx-0/rps_cpus 2>/dev/null || echo 0)" != "0" ] && [ -x /etc/init.d/packet_steering ]; then
-		/etc/init.d/packet_steering reload >/dev/null 2>&1 || true
-	fi
 }
 
 apply_ppe_bind_rate() {
