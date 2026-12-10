@@ -56,7 +56,9 @@ jobs:
       - name: Install gitleaks
         run: |
           GITLEAKS_VERSION="8.30.1"
+          GITLEAKS_SHA256="551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
           curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          printf '%s  /tmp/gitleaks.tar.gz\n' "$GITLEAKS_SHA256" | sha256sum -c -
           tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
           sudo install -m 0755 /tmp/gitleaks /usr/local/bin/gitleaks
 
@@ -71,7 +73,7 @@ jobs:
           else
             gitleaks git . --config .gitleaks.toml --no-banner --redact --log-opts="-n 50"
           fi
-          for dir in configs target/linux/airoha scripts files package/base-files/files-nnrrwrt .github; do
+          for dir in configs target/linux/airoha patches scripts package/base-files/files-nnrrwrt .github; do
             [ -d "$dir" ] || continue
             gitleaks dir "$dir" --config .gitleaks.toml --no-banner --redact
           done
@@ -100,11 +102,23 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           INPUT_CREATE_RELEASE: ${{ inputs.create_release }}
           INPUT_TAG: ${{ inputs.tag }}
+          INPUT_TARGETS: ${{ inputs.targets }}
         run: |
           tag=""
           if [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ]; then
             tag="$REF_NAME"
           elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_CREATE_RELEASE" = "true" ]; then
+            if [ -z "$INPUT_TAG" ]; then
+              echo "::error::create_release=true requires a non-empty tag input"
+              exit 1
+            fi
+            case "${INPUT_TARGETS:-nnrrwrt-xg040g-md}" in
+              nnrrwrt-xg040g-md|all) ;;
+              *)
+                echo "::error::create_release=true requires targets to include nnrrwrt-xg040g-md (got '$INPUT_TARGETS')"
+                exit 1
+                ;;
+            esac
             tag="$INPUT_TAG"
           fi
           version=""
@@ -149,16 +163,19 @@ jobs:
             build-essential bzip2 file gawk git libncurses-dev perl python3 \
             shellcheck unzip xz-utils
           ACTIONLINT_VERSION="1.7.12"
+          ACTIONLINT_SHA256="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
           curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" -o /tmp/actionlint.tar.gz
+          printf '%s  /tmp/actionlint.tar.gz\n' "$ACTIONLINT_SHA256" | sha256sum -c -
           tar -xzf /tmp/actionlint.tar.gz -C /tmp actionlint
           sudo install -m 0755 /tmp/actionlint /usr/local/bin/actionlint
 
       - name: Run repository static checks
         run: ./.github/scripts/check-static.sh
 
-      - name: Update and install feeds for defconfig check
+      - name: Update, patch, and install feeds for defconfig check
         run: |
           ./scripts/feeds update -a
+          ./scripts/apply-feed-patches.sh
           ./scripts/feeds install -a
 
       - name: Verify merged Kconfig and defconfig
@@ -182,7 +199,6 @@ jobs:
     needs: [sanitize, static-checks]
     runs-on: ubuntu-24.04
     timeout-minutes: 360
-    environment: release
     strategy:
       fail-fast: false
       matrix:
@@ -221,6 +237,7 @@ jobs:
       - name: Install feeds
         run: |
           ./scripts/feeds update -a
+          ./scripts/apply-feed-patches.sh
           ./scripts/feeds install -a
 
       - name: Load repository signing key
@@ -274,12 +291,6 @@ jobs:
           fi
           grep -E '^CONFIG_(TARGET_airoha|TARGET_MULTI_PROFILE|DEVEL|CCACHE|AUTOREMOVE|USE_APK|SIGNED_PACKAGES|SIGN_EACH_PACKAGE|USE_LLVM|BPF_TOOLCHAIN|TOOLCHAIN|GCC|BINUTILS|GDB|MUSL|GLIBC|USE_MUSL|USE_GLIBC|USE_RUST|RUST_|PKG_CC_STACKPROTECTOR|SSP_SUPPORT|FORTIFY|RELRO|ASLR|PIE)' .config \
             | LC_ALL=C sort > tmp/toolchain-cache-key.txt
-          {
-            cat tmp/toolchain-cache-key.txt
-            grep -E '^CONFIG_(TARGET_PER_DEVICE_ROOTFS|PACKAGE_kmod-airoha|PACKAGE_airoha-tr069-fake|PACKAGE_tailscale|PACKAGE_python3)' .config | LC_ALL=C sort || true
-            git -C feeds/packages rev-parse HEAD:lang/rust HEAD:lang/golang HEAD:lang/python HEAD:devel/rust-bindgen 2>/dev/null || true
-            git -C feeds/luci rev-parse HEAD:modules/luci-base HEAD:contrib/package/csstidy 2>/dev/null || true
-          } > tmp/hostpkg-cache-key.txt
 
       - name: Cache downloads
         uses: actions/cache@v4
@@ -297,18 +308,7 @@ jobs:
           path: |
             staging_dir/host
             staging_dir/toolchain-*
-          key: nnrrwrt-toolchain-v1-${{ matrix.target }}-${{ hashFiles('tools/**', 'toolchain/**', 'package/system/apk/**', 'package/system/fwtool/**', 'package/system/ucert/**', 'package/system/usign/**', 'package/libs/libubox/**', 'package/libs/libjson-c/**', 'include/host-build.mk', 'include/toolchain-build.mk', 'include/subdir.mk', 'include/kernel-version.mk', 'include/prereq-build.mk', 'rules.mk', 'Makefile', 'tmp/toolchain-cache-key.txt') }}
-
-      - name: Cache host packages and language toolchains
-        id: cache-hostpkg
-        uses: actions/cache@v4
-        with:
-          path: |
-            staging_dir/hostpkg
-            staging_dir/target-*/host
-            build_dir/hostpkg
-            build_dir/target-*/host
-          key: nnrrwrt-hostpkg-v1-${{ matrix.target }}-${{ hashFiles('tools/**', 'toolchain/**', 'package/system/apk/**', 'package/utils/ucode/**', 'package/libs/libubox/**', 'package/libs/ncurses/**', 'package/libs/libffi/**', 'package/libs/libjson-c/**', 'package/utils/lua/**', 'package/utils/bzip2/**', 'package/system/fwtool/**', 'package/system/usign/**', 'package/system/ucert/**', 'package/boot/arm-trusted-firmware-tools/**', 'package/boot/arm-trusted-firmware-airoha/**', 'include/host-build.mk', 'include/toolchain-build.mk', 'include/subdir.mk', 'include/kernel-version.mk', 'include/prereq-build.mk', 'include/rust-values.mk', 'rules.mk', 'Makefile', 'tmp/hostpkg-cache-key.txt') }}
+          key: nnrrwrt-toolchain-v2-${{ runner.os }}-ubuntu2404-${{ matrix.target }}-${{ hashFiles('tools/**', 'toolchain/**', 'package/system/apk/**', 'package/system/fwtool/**', 'package/system/ucert/**', 'package/system/usign/**', 'package/libs/libubox/**', 'package/libs/libjson-c/**', 'include/host-build.mk', 'include/toolchain-build.mk', 'include/subdir.mk', 'include/kernel-version.mk', 'include/prereq-build.mk', 'rules.mk', 'Makefile', 'tmp/toolchain-cache-key.txt') }}
 
       - name: Cache ccache
         uses: actions/cache@v4
@@ -321,75 +321,6 @@ jobs:
 
       - name: Download sources
         run: make download -j"$(nproc)"
-
-      - name: Refresh restored build cache stamps
-        if: steps.cache-toolchain.outputs.cache-hit == 'true' || steps.cache-hostpkg.outputs.cache-hit == 'true'
-        env:
-          CACHE_TOOLCHAIN_HIT: ${{ steps.cache-toolchain.outputs.cache-hit }}
-          CACHE_HOSTPKG_HIT: ${{ steps.cache-hostpkg.outputs.cache-hit }}
-        run: |
-          stamp_ref="$(mktemp)"
-          trap 'rm -f "$stamp_ref"' EXIT
-          if [ "$CACHE_HOSTPKG_HIT" = "true" ] && [ "$CACHE_TOOLCHAIN_HIT" != "true" ]; then
-            rm -rf \
-              build_dir/hostpkg/apk-* \
-              build_dir/hostpkg/fwtool-* \
-              build_dir/hostpkg/ucert-* \
-              build_dir/hostpkg/usign-* \
-              build_dir/hostpkg/libubox-* \
-              build_dir/hostpkg/json-c-* \
-              staging_dir/hostpkg/stamp/.fwtool_installed \
-              staging_dir/hostpkg/stamp/.ucert_installed \
-              staging_dir/hostpkg/stamp/.usign_installed
-          fi
-          touch "$stamp_ref"
-          if [ "$CACHE_TOOLCHAIN_HIT" = "true" ]; then
-            [ -f staging_dir/host/.prereq-build ] && touch -r "$stamp_ref" staging_dir/host/.prereq-build
-            [ -f staging_dir/host/.prepared ] && touch -r "$stamp_ref" staging_dir/host/.prepared
-          fi
-          if [ "$CACHE_HOSTPKG_HIT" = "true" ]; then
-            host_build_dirs=()
-            for dir in build_dir/hostpkg build_dir/hostpkg/pypi build_dir/target-*/host; do
-              [ -d "$dir" ] && host_build_dirs+=("$dir")
-            done
-            if [ "${#host_build_dirs[@]}" -gt 0 ]; then
-              find "${host_build_dirs[@]}" -maxdepth 2 -type f -name '.prepared*' -exec touch -r "$stamp_ref" {} +
-              sleep 1
-              touch "$stamp_ref"
-              find "${host_build_dirs[@]}" -maxdepth 2 -type f -name '.configured*' -exec touch -r "$stamp_ref" {} +
-              sleep 1
-              touch "$stamp_ref"
-              find "${host_build_dirs[@]}" -maxdepth 2 -type f -name '.built*' -exec touch -r "$stamp_ref" {} +
-            fi
-            sleep 1
-            touch "$stamp_ref"
-            if [ -d staging_dir/hostpkg/stamp ]; then
-              find staging_dir/hostpkg/stamp -maxdepth 1 -type f -name '.*_installed' -exec touch -r "$stamp_ref" {} +
-            fi
-          fi
-          if [ "$CACHE_TOOLCHAIN_HIT" = "true" ]; then
-            sleep 1
-            touch "$stamp_ref"
-            if [ -d staging_dir/host/stamp ]; then
-              find staging_dir/host/stamp -maxdepth 1 -type f -name '.*_installed' -exec touch -r "$stamp_ref" {} +
-            fi
-            sleep 1
-            touch "$stamp_ref"
-            if [ -d staging_dir/host/stamp ]; then
-              find staging_dir/host/stamp -maxdepth 1 -type f -name '.tools_compile*' -exec touch -r "$stamp_ref" {} +
-            fi
-            for info_mk in staging_dir/toolchain-*/info.mk; do
-              [ -f "$info_mk" ] && touch -r "$stamp_ref" "$info_mk"
-            done
-            for stamp_dir in staging_dir/toolchain-*/stamp; do
-              [ -d "$stamp_dir" ] && find "$stamp_dir" -maxdepth 1 -type f -name '.*_installed' -exec touch -r "$stamp_ref" {} +
-            done
-            sleep 1
-            touch "$stamp_ref"
-            for stamp_dir in staging_dir/toolchain-*/stamp; do
-              [ -d "$stamp_dir" ] && find "$stamp_dir" -maxdepth 1 -type f -name '.toolchain_compile*' -exec touch -r "$stamp_ref" {} +
-            done
-          fi
 
       - name: Build ${{ matrix.target }}
         env:
@@ -453,6 +384,7 @@ jobs:
     needs: [sanitize, static-checks, build]
     if: ${{ needs.static-checks.outputs.release_tag != '' }}
     runs-on: ubuntu-24.04
+    environment: release
     permissions:
       contents: write
 
@@ -471,7 +403,14 @@ jobs:
 
       - name: Create checksums
         working-directory: release
-        run: sha256sum -- *.itb > sha256sums
+        run: |
+          shopt -s nullglob
+          itb_files=(*.itb)
+          if [ "${#itb_files[@]}" -eq 0 ]; then
+            echo "::error::No .itb release images found in release/"
+            exit 1
+          fi
+          sha256sum -- "${itb_files[@]}" > sha256sums
 
       - name: Create GitHub release
         env:

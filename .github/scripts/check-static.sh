@@ -20,17 +20,18 @@ bash_scripts=(
 	.github/scripts/check-static.sh
 )
 posix_scripts=(
+	scripts/apply-feed-patches.sh
+	scripts/bump-feeds.sh
 	scripts/sanitize-path.sh
 	scripts/command_all.sh
 )
-mapfile -t airoha_scripts < <(find target/linux/airoha -type f \( -path '*/base-files/etc/board.d/*' -o -path '*/base-files/etc/init.d/*' -o -path '*/base-files/etc/hotplug.d/*' -o -path '*/base-files/etc/uci-defaults/*' -o -path '*/base-files/lib/preinit/*' -o -path '*/base-files/lib/upgrade/*.sh' -o -path '*/base-files/usr/sbin/*' \) | sort)
+mapfile -t airoha_scripts < <(find target/linux/airoha -type f \( -path '*/base-files/etc/board.d/*' -o -path '*/base-files/etc/init.d/*' -o -path '*/base-files/etc/hotplug.d/*' -o -path '*/base-files/etc/uci-defaults/*' -o -path '*/base-files/lib/preinit/*' -o -path '*/base-files/lib/upgrade/*.sh' -o -path '*/base-files/usr/libexec/platform/*' -o -path '*/base-files/usr/sbin/*' \) | sort)
 custom_scripts=()
-for dir in files package/base-files/files-nnrrwrt; do
-	[ -d "$dir" ] || continue
+if [ -d package/base-files/files-nnrrwrt ]; then
 	while IFS= read -r script; do
 		custom_scripts+=("$script")
-	done < <(find "$dir" -type f \( -path '*/etc/uci-defaults/*' -o -path '*/etc/board.d/*' -o -path '*/etc/init.d/*' -o -path '*/etc/hotplug.d/*' -o -path '*/usr/sbin/*' \) | sort)
-done
+	done < <(find package/base-files/files-nnrrwrt -type f \( -path '*/etc/uci-defaults/*' -o -path '*/etc/board.d/*' -o -path '*/etc/init.d/*' -o -path '*/etc/hotplug.d/*' -o -path '*/usr/sbin/*' \) | sort)
+fi
 
 for s in "${bash_scripts[@]}"; do
 	bash -n "$s"
@@ -59,8 +60,14 @@ else
 fi
 
 echo "[3/5] Checking feeds.conf.default and target configs..."
-grep -qE '^src-git[[:space:]]+nnrrwrt_drivers[[:space:]]+https://github\.com/grislux55/nnrrwrt-drivers\.git$' feeds.conf.default || fail "feeds.conf.default missing https://github.com/grislux55/nnrrwrt-drivers.git"
-grep -qE '^src-git[[:space:]]+nnrrwrt_packages[[:space:]]+https://github\.com/grislux55/nnrrwrt-packages\.git$' feeds.conf.default || fail "feeds.conf.default missing https://github.com/grislux55/nnrrwrt-packages.git"
+[ ! -d files ] || fail "Top-level files/ overlay is forbidden; use patches/feeds/ or target/package base-files"
+[ ! -d package/emortal/luci-app-cpufreq ] || fail "package/emortal/luci-app-cpufreq must not shadow feeds/luci; use patches/feeds/luci/"
+grep -qE '^src-git[[:space:]]+nnrrwrt_drivers[[:space:]]+https://github\.com/grislux55/nnrrwrt-drivers\.git\^[0-9a-f]{40}$' feeds.conf.default || fail "feeds.conf.default missing pinned https://github.com/grislux55/nnrrwrt-drivers.git^<sha>"
+grep -qE '^src-git[[:space:]]+nnrrwrt_packages[[:space:]]+https://github\.com/grislux55/nnrrwrt-packages\.git\^[0-9a-f]{40}$' feeds.conf.default || fail "feeds.conf.default missing pinned https://github.com/grislux55/nnrrwrt-packages.git^<sha>"
+while IFS= read -r feed_line; do
+	[[ "$feed_line" =~ ^src-git[[:space:]] ]] || continue
+	[[ "$feed_line" =~ \^[0-9a-f]{40}$ ]] || fail "Unpinned src-git entry in feeds.conf.default: $feed_line"
+done < feeds.conf.default
 grep -q '^CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_nokia_xg-040g-md-ubi=y$' configs/an7581.config || fail "an7581.config missing nokia_xg-040g-md-ubi"
 grep -q '^# CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_nokia_xg-040g-md-ubi-usb-sfp is not set$' configs/an7581.config || fail "an7581.config must leave nokia_xg-040g-md-ubi-usb-sfp unset"
 [ -f configs/nnrrwrt-xg040g-md.config ] || fail "Missing configs/nnrrwrt-xg040g-md.config"
@@ -91,6 +98,19 @@ while IFS= read -r pfile; do
 done < <(find target/linux/airoha/patches-6.18 -maxdepth 1 -type f | sort)
 [ "$patch_count" -gt 0 ] || fail "No patches found in target/linux/airoha/patches-6.18"
 echo "[OK] Verified $patch_count kernel patches in target/linux/airoha/patches-6.18"
+
+feed_patch_count=0
+if [ -d patches/feeds ]; then
+	while IFS= read -r pfile; do
+		feed_patch_count=$((feed_patch_count + 1))
+		base="$(basename "$pfile")"
+		[[ "$base" =~ ^[0-9]{3}.*\.patch$ ]] || fail "Invalid feed patch filename format: $pfile"
+		[ -s "$pfile" ] || fail "Empty feed patch file: $pfile"
+		grep -qE '^(---|\+\+\+|diff --git )' "$pfile" || fail "Invalid diff header in feed patch: $pfile"
+	done < <(find patches/feeds -mindepth 2 -maxdepth 2 -type f | sort)
+fi
+[ "$feed_patch_count" -gt 0 ] || fail "No feed patches found under patches/feeds"
+echo "[OK] Verified $feed_patch_count feed patches in patches/feeds"
 
 echo "[5/5] Checking kconfig / defconfig consistency..."
 if [ "$WITH_DEFCONFIG" -eq 1 ]; then
