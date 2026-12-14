@@ -8,6 +8,10 @@
 #include "an758x-nokia_xg-040g-common.dtsi"
 
 / {
+	aliases {
+		pon-calibration = &pon_calibration_storage;
+	};
+
 	gpio-keys {
 		compatible = "gpio-keys";
 
@@ -33,18 +37,23 @@
 			color = <LED_COLOR_ID_GREEN>;
 			function = LED_FUNCTION_WAN;
 			gpios = <&en7581_pinctrl 18 GPIO_ACTIVE_LOW>;
+			/* Registration maps O1-O3 to fast blink, O4 to slow blink, and O5 on. */
+			linux,default-trigger = "pon0-registration";
 		};
 
 		led-2 {
 			color = <LED_COLOR_ID_RED>;
 			function = LED_FUNCTION_WAN;
 			gpios = <&en7581_pinctrl 19 GPIO_ACTIVE_LOW>;
+			/* The pon0-los trigger drives the LOS LED. */
+			linux,default-trigger = "pon0-los";
 		};
 
 		led-3 {
 			color = <LED_COLOR_ID_GREEN>;
 			function = LED_FUNCTION_WAN_ONLINE;
 			gpios = <&en7581_pinctrl 20 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "pon0-online";
 		};
 
 		led-4 {
@@ -75,27 +84,54 @@
 		regulator-name = "fixed-3.3V";
 	};
 
-	reg_usb_5v: regulator-usb-5v {
+	reg_usb1_vbus: regulator-usb1-vbus {
 		compatible = "regulator-fixed";
 		enable-active-high;
-		gpio = <&en7581_pinctrl 24 GPIO_ACTIVE_HIGH>;
+		gpio = <&en7581_pinctrl 23 GPIO_ACTIVE_HIGH>;
 		regulator-boot-on;
 		regulator-max-microvolt = <5000000>;
 		regulator-min-microvolt = <5000000>;
-		regulator-name = "usb-5v";
+		regulator-name = "usb1-vbus";
+	};
+
+	reg_usb2_vbus: regulator-usb2-vbus {
+		compatible = "regulator-fixed";
+		enable-active-high;
+		gpio = <&en7581_pinctrl 25 GPIO_ACTIVE_HIGH>;
+		regulator-boot-on;
+		regulator-max-microvolt = <5000000>;
+		regulator-min-microvolt = <5000000>;
+		regulator-name = "usb2-vbus";
 	};
 
 	/*
-	 * Controls both USB ports at once
+	 * The port power switches report over-current on GPIO21 and GPIO22.
+	 * These nodes own the VBUS regulators, the xHCI nodes carry no
+	 * vbus-supply.
 	 */
-	usb-power {
-		compatible = "regulator-output";
-		vout-supply = <&reg_usb_5v>;
+	usb1-vbus-oc {
+		compatible = "usb-vbus-oc-gpio";
+		overcurrent-gpios = <&en7581_pinctrl 21 GPIO_ACTIVE_LOW>;
+		vbus-supply = <&reg_usb1_vbus>;
+	};
+
+	usb2-vbus-oc {
+		compatible = "usb-vbus-oc-gpio";
+		overcurrent-gpios = <&en7581_pinctrl 22 GPIO_ACTIVE_LOW>;
+		vbus-supply = <&reg_usb2_vbus>;
 	};
 };
 
 &en7581_pinctrl {
 	gpio-ranges = <&en7581_pinctrl 0 13 50>;
+
+	/* Select the PON mux while leaving GPIO38 under optical frontend control. */
+	pon_pins: pon-pins {
+		mux {
+			function = "pon";
+			groups = "pon_tx_disable_gpio";
+		};
+	};
 
 	mdio_pins: mdio-pins {
 		mux {
@@ -131,8 +167,28 @@
 	};
 };
 
+&i2c0 {
+	/* The 0x50 window loads MD32 while the frontend owns runtime window 0x51. */
+	en7572: optical-front-end@50 {
+		compatible = "airoha,en7572";
+		reg = <0x50>;
+
+		/* GPIO38 is the active-high PHY_TX_POWER_DISABLE signal. */
+		tx-disable-gpios = <&en7581_pinctrl 38 GPIO_ACTIVE_HIGH>;
+
+		/*
+		 * The 512 bytes after the bosa header contain per-device optical data.
+		 * The driver checks them against the record head and CRC.
+		 */
+		nvmem-cells = <&pon_calibration>, <&pon_calibration_magic>,
+			      <&pon_calibration_crc>;
+		nvmem-cell-names = "calibration", "calibration-magic",
+				   "calibration-crc";
+	};
+};
+
 &mdio {
-	/* Airoha EN8811 2.5Gbps phy */
+	/* Airoha EN8811H 2.5Gbps PHY */
 	en8811: ethernet-phy@f {
 		compatible = "ethernet-phy-id03a2.a411";
 		reg = <0xf>;
@@ -158,6 +214,7 @@
 
 &switch {
 	status = "okay";
+	airoha,gphy-tx-amp-comp;
 
 	pinctrl-names = "default";
 	pinctrl-0 = <&mdio_pins>;
@@ -172,6 +229,10 @@
 &gsw_phy2 {
 	status = "okay";
 
+	/*
+	 * The MD variant uses the switch PHY2 link-change interrupt.
+	 * The TF board removes this property and uses phylib polling.
+	 */
 	interrupts = <2>;
 
 	pinctrl-names = "gbe-led";
@@ -244,7 +305,7 @@
 	phy-mode = "2500base-x";
 
 	nvmem-cell-names = "mac-address";
-	nvmem-cells = <&macaddr_factory_3e (0)>;
+	nvmem-cells = <&macaddr_factory_3e 0>;
 };
 
 &usb0 {
