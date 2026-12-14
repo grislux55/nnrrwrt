@@ -125,6 +125,21 @@ for netdev in /sys/class/net/*; do
 	has_lower_dev "$netdev" && continue
 
 	devname="${netdev##*/}"
+	if [ -d "$netdev/dsa" ]; then
+		rps_hex="$(tr -d ' \n,' < "$netdev/queues/rx-0/rps_cpus" 2>/dev/null || echo 0)"
+		if [ "$((0x${rps_hex:-0}))" -eq 0 ]; then
+			pass "$devname (DSA conduit) rx-0 rps_cpus=0 (RPS deferred to DSA user ports)"
+		else
+			warn "$devname (DSA conduit) rx-0 rps_cpus=0x$rps_hex (recommended 0 to avoid pre-untag mis-hash)"
+		fi
+		for upper in "$netdev"/upper_*; do
+			[ -d "$upper" ] || continue
+			[ -e "$upper/phys_switch_id" ] || continue
+			check_rps_dev "${upper##*/upper_}" "$QDMA0_CPU"
+			RPS_CHECKED=$((RPS_CHECKED + 1))
+		done
+		continue
+	fi
 	if [ -e "$netdev/xpon" ]; then
 		check_rps_dev "$devname" "$QDMA1_CPU"
 	else

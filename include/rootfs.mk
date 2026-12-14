@@ -110,6 +110,7 @@ define prepare_rootfs
 				}1' $(1)/usr/lib/opkg/status) ; \
 			$(if $(SOURCE_DATE_EPOCH),sed -i "s/Installed-Time: .*/Installed-Time: $(SOURCE_DATE_EPOCH)/" $(1)/usr/lib/opkg/status ;) \
 		fi; \
+		rm -f ./etc/init.d/*.orig ./etc/rc.d/*.orig; \
 		for script in ./etc/init.d/*; do \
 			grep '#!/bin/sh /etc/rc.common' $$script >/dev/null || continue; \
 			if ! echo " $(3) " | grep -q " $$(basename $$script) "; then \

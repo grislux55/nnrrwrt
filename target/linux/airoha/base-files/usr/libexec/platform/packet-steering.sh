@@ -88,6 +88,26 @@ for netdev in /sys/class/net/*; do
 		esac
 	fi
 
+	if [ -d "$netdev/dsa" ]; then
+		# Do not run RPS/RFS on the DSA conduit before DSA tag stripping:
+		# mt7530 tags shift L3/L4 headers and mis-hash/reorder TCP flows.
+		for q in "$netdev"/queues/rx-*; do
+			[ -w "$q/rps_cpus" ] && printf '0\n' > "$q/rps_cpus" 2>/dev/null || true
+			[ -w "$q/rps_flow_cnt" ] && printf '0\n' > "$q/rps_flow_cnt" 2>/dev/null || true
+		done
+		for upper in "$netdev"/upper_*; do
+			[ -d "$upper" ] || continue
+			[ -e "$upper/phys_switch_id" ] || continue
+			for q in "$upper"/queues/rx-*; do
+				[ -w "$q/rps_cpus" ] && printf '%s\n' "$rps_mask" > "$q/rps_cpus" 2>/dev/null || true
+				if [ "${steering_flows:-0}" -gt 0 ] 2>/dev/null && [ -w "$q/rps_flow_cnt" ]; then
+					printf '%s\n' "$steering_flows" > "$q/rps_flow_cnt" 2>/dev/null || true
+				fi
+			done
+		done
+		continue
+	fi
+
 	for q in "$netdev"/queues/rx-*/rps_cpus; do
 		[ -w "$q" ] || continue
 		printf '%s\n' "$rps_mask" > "$q" 2>/dev/null || true

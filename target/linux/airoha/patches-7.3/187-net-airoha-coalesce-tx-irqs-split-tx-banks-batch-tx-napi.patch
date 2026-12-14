@@ -1,0 +1,568 @@
+From: NNRRWrt <dev@nnrrwrt.local>
+Subject: [PATCH] net: airoha: coalesce TX completion IRQs, isolate TX IRQ banks, batch TX NAPI cleanup, and drop doorbell RMW
+
+Configure QDMA TX completion IRQ coalescing via REG_TX_IRQ_CFG threshold
+and REG_TX_IRQ_PTIME (0x0060) timeout, expose tx-usecs and tx-frames in
+ethtool coalescing ops, route TX_DONE_INT_MASK onto irq_banks[2..3] away
+from RX[0] on irq_banks[0], batch contiguous ring completions under a
+single lock with napi_consume_skb() outside q->lock, and replace MMIO
+read-modify-write doorbells with direct writes on CPU_IDX and
+IRQ_CLEAR_LEN.
+
+---
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
+index b48a868..5aa015e 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -1017,9 +1017,8 @@ static int airoha_qdma_fill_rx_queue(struct airoha_queue *q)
+ 	}
+ 
+ 	if (nframes)
+-		airoha_qdma_rmw(qdma, REG_RX_CPU_IDX(qid),
+-				RX_RING_CPU_IDX_MASK,
+-				FIELD_PREP(RX_RING_CPU_IDX_MASK, q->head));
++		airoha_qdma_wr(qdma, REG_RX_CPU_IDX(qid),
++			       FIELD_PREP(RX_RING_CPU_IDX_MASK, q->head));
+ 
+ 	return nframes;
+ }
+@@ -1623,8 +1622,135 @@ static void airoha_unmap_xmit_buf(struct airoha_eth *eth,
+ 	e->dma_type = AIROHA_DMA_UNMAPPED;
+ }
+ 
++static inline struct airoha_irq_bank *
++airoha_qdma_tx_irq_bank(struct airoha_qdma *qdma, int id)
++{
++	unsigned int idx = min_t(unsigned int, 2 + id,
++				 ARRAY_SIZE(qdma->irq_banks) - 1);
++
++	return &qdma->irq_banks[idx];
++}
++
++u32 airoha_qdma_encode_tx_delay_int(u16 usecs, u16 max_frames, u16 *thr_out)
++{
++	u32 ticks;
++	u16 thr;
++
++	if (!usecs && max_frames <= 1) {
++		if (thr_out)
++			*thr_out = 1;
++		return 0;
++	}
++
++	if (max_frames <= 1 && usecs)
++		thr = 16;
++	else
++		thr = min_t(u16, max_frames, TX_DELAY_INT_MAX_FRAMES);
++
++	ticks = clamp_t(u32, DIV_ROUND_UP(usecs, TX_DELAY_INT_TIME_UNIT_US),
++			1, TX_DELAY_INT_MAX_TICKS);
++
++	if (thr_out)
++		*thr_out = thr;
++
++	return FIELD_PREP(TX_IRQ_PTIME_MASK, ticks);
++}
++
++static void airoha_qdma_set_tx_delay_int(struct airoha_qdma *qdma,
++					 u16 usecs, u16 max_frames)
++{
++	struct airoha_tx_irq_queue *irq_q = &qdma->q_tx_irq[0];
++	u16 thr = 1;
++	u32 ptime;
++
++	ptime = airoha_qdma_encode_tx_delay_int(usecs, max_frames, &thr);
++	airoha_qdma_rmw(qdma, REG_TX_IRQ_CFG(0), TX_IRQ_THR_MASK,
++			FIELD_PREP(TX_IRQ_THR_MASK, thr));
++	airoha_qdma_rmw(qdma, REG_TX_IRQ_PTIME, TX_IRQ_PTIME_MASK, ptime);
++	WRITE_ONCE(irq_q->tx_usecs, usecs);
++	WRITE_ONCE(irq_q->tx_max_frames, max_frames);
++}
++
++#define AIROHA_TX_CLEAN_BATCH	32
++
++struct airoha_tx_clean_item {
++	void *buf;
++	u32 desc_ctrl;
++	bool is_xdpf;
++};
++
++static void airoha_tx_flush_clean_batch(struct airoha_tx_clean_item *items,
++					int count, int budget)
++{
++	struct net_device *bql_netdev = NULL;
++	struct airoha_gdm_dev *bql_dev = NULL;
++	unsigned int bql_pkts = 0, bql_bytes = 0;
++	u16 bql_qidx = 0;
++	int i;
++
++	for (i = 0; i < count; i++) {
++		struct sk_buff *skb;
++		struct airoha_gdm_dev *dev = NULL;
++		u16 qidx;
++
++		if (items[i].is_xdpf) {
++			xdp_return_frame(items[i].buf);
++			continue;
++		}
++
++		skb = items[i].buf;
++		qidx = skb_get_queue_mapping(skb);
++		/* PON control frames are owned by OMCI/OAM netdevs. */
++		if (skb->dev->netdev_ops == &airoha_netdev_ops)
++			dev = netdev_priv(skb->dev);
++		if (dev && test_bit(AIROHA_DEV_F_PON, &dev->flags)) {
++			if (items[i].desc_ctrl & QDMA_DESC_DROP_MASK) {
++				atomic64_inc(&dev->pon_stats.tx_packets_hw_dropped);
++			} else {
++				atomic64_inc(&dev->pon_stats.tx_packets_completed);
++				atomic64_add(skb->len,
++					     &dev->pon_stats.tx_bytes_completed);
++			}
++		}
++
++		if (bql_pkts &&
++		    (bql_netdev != skb->dev || bql_qidx != qidx)) {
++			struct netdev_queue *txq =
++				netdev_get_tx_queue(bql_netdev, bql_qidx);
++
++			if (bql_dev)
++				spin_lock_bh(&bql_dev->txq_lock[bql_qidx]);
++			netdev_tx_completed_queue(txq, bql_pkts, bql_bytes);
++			if (bql_dev)
++				spin_unlock_bh(&bql_dev->txq_lock[bql_qidx]);
++			bql_pkts = 0;
++			bql_bytes = 0;
++		}
++
++		bql_netdev = skb->dev;
++		bql_dev = dev;
++		bql_qidx = qidx;
++		bql_pkts++;
++		bql_bytes += skb->len;
++
++		napi_consume_skb(skb, budget);
++	}
++
++	if (bql_pkts) {
++		struct netdev_queue *txq =
++			netdev_get_tx_queue(bql_netdev, bql_qidx);
++
++		if (bql_dev)
++			spin_lock_bh(&bql_dev->txq_lock[bql_qidx]);
++		netdev_tx_completed_queue(txq, bql_pkts, bql_bytes);
++		if (bql_dev)
++			spin_unlock_bh(&bql_dev->txq_lock[bql_qidx]);
++	}
++}
++
+ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
+ {
++	struct airoha_tx_clean_item batch[AIROHA_TX_CLEAN_BATCH];
+ 	struct airoha_tx_irq_queue *irq_q;
+ 	int id, done = 0, irq_queued;
+ 	struct airoha_qdma *qdma;
+@@ -1643,129 +1769,123 @@ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
+ 
+ 	while (irq_queued > 0 && done < budget) {
+ 		u32 qid, val = irq_q->q[head];
+-		struct airoha_qdma_desc *desc;
+-		struct airoha_queue_entry *e;
+ 		struct airoha_queue *q;
+-		u32 index, desc_ctrl;
+-		struct sk_buff *skb;
++		int batch_cnt = 0;
++		bool need_wake = false;
+ 
+ 		if (val == 0xff)
+ 			break;
+ 
+-		irq_q->q[head] = 0xff; /* mark as done */
+-		head = (head + 1) % irq_q->size;
+-		irq_queued--;
+-		done++;
+-
+ 		qid = FIELD_GET(IRQ_RING_IDX_MASK, val);
+-		if (qid >= ARRAY_SIZE(qdma->q_tx))
++		if (qid >= ARRAY_SIZE(qdma->q_tx) || !qdma->q_tx[qid].ndesc) {
++			irq_q->q[head] = 0xff;
++			head = (head + 1) % irq_q->size;
++			irq_queued--;
++			done++;
+ 			continue;
++		}
+ 
+ 		q = &qdma->q_tx[qid];
+-		if (!q->ndesc)
+-			continue;
+-
+-		index = FIELD_GET(IRQ_DESC_IDX_MASK, val);
+-		if (index >= q->ndesc)
+-			continue;
+-
+ 		spin_lock_bh(&q->lock);
+ 
+-		if (!q->queued)
+-			goto unlock;
++		while (irq_queued > 0 && done < budget &&
++		       batch_cnt < AIROHA_TX_CLEAN_BATCH) {
++			struct airoha_qdma_desc *desc;
++			struct airoha_queue_entry *e;
++			u32 cur_val = irq_q->q[head];
++			u32 index, desc_ctrl;
+ 
+-		desc = &q->desc[index];
+-		desc_ctrl = le32_to_cpu(desc->ctrl);
++			if (cur_val == 0xff)
++				break;
++			if (FIELD_GET(IRQ_RING_IDX_MASK, cur_val) != qid)
++				break;
+ 
+-		if (!(desc_ctrl & QDMA_DESC_DONE_MASK) &&
+-		    !(desc_ctrl & QDMA_DESC_DROP_MASK))
+-			goto unlock;
++			irq_q->q[head] = 0xff; /* mark as done */
++			head = (head + 1) % irq_q->size;
++			irq_queued--;
++			done++;
+ 
+-		e = &q->entry[index];
+-		if (e->tx_type == AIROHA_TX_TYPE_XDPF) {
+-			struct xdp_frame *xdpf = e->xdpf;
++			index = FIELD_GET(IRQ_DESC_IDX_MASK, cur_val);
++			if (index >= q->ndesc || !q->queued)
++				continue;
+ 
+-			e->xdpf = NULL;
+-			e->tx_type = AIROHA_TX_TYPE_SKB;
+-			airoha_unmap_xmit_buf(eth, e);
+-			list_add_tail(&e->list, &q->tx_list);
++			desc = &q->desc[index];
++			desc_ctrl = le32_to_cpu(desc->ctrl);
++			if (!(desc_ctrl & QDMA_DESC_DONE_MASK) &&
++			    !(desc_ctrl & QDMA_DESC_DROP_MASK))
++				continue;
+ 
+-			WRITE_ONCE(desc->msg0, 0);
+-			WRITE_ONCE(desc->msg1, 0);
+-			q->queued--;
++			e = &q->entry[index];
++			if (e->tx_type == AIROHA_TX_TYPE_XDPF) {
++				struct xdp_frame *xdpf = e->xdpf;
+ 
+-			if (xdpf)
+-				xdp_return_frame(xdpf);
+-			skb = NULL;
+-		} else {
+-			skb = e->skb;
+-			e->skb = NULL;
+-			e->tx_type = AIROHA_TX_TYPE_SKB;
++				e->xdpf = NULL;
++				e->tx_type = AIROHA_TX_TYPE_SKB;
++				airoha_unmap_xmit_buf(eth, e);
++				list_add_tail(&e->list, &q->tx_list);
++
++				WRITE_ONCE(desc->msg0, 0);
++				WRITE_ONCE(desc->msg1, 0);
++				q->queued--;
++
++				if (xdpf) {
++					batch[batch_cnt].buf = xdpf;
++					batch[batch_cnt].desc_ctrl = desc_ctrl;
++					batch[batch_cnt].is_xdpf = true;
++					batch_cnt++;
++				}
++			} else {
++				struct sk_buff *skb = e->skb;
+ 
+-			airoha_unmap_xmit_buf(eth, e);
+-			list_add_tail(&e->list, &q->tx_list);
++				e->skb = NULL;
++				e->tx_type = AIROHA_TX_TYPE_SKB;
+ 
+-			WRITE_ONCE(desc->msg0, 0);
+-			WRITE_ONCE(desc->msg1, 0);
+-			q->queued--;
+-		}
++				airoha_unmap_xmit_buf(eth, e);
++				list_add_tail(&e->list, &q->tx_list);
+ 
+-		if (skb) {
+-			u16 qidx = skb_get_queue_mapping(skb);
+-			struct airoha_gdm_dev *dev = NULL;
+-			struct netdev_queue *txq;
+-
+-			/* PON control frames are owned by OMCI/OAM netdevs. */
+-			if (skb->dev->netdev_ops == &airoha_netdev_ops)
+-				dev = netdev_priv(skb->dev);
+-			if (dev && test_bit(AIROHA_DEV_F_PON, &dev->flags)) {
+-				if (desc_ctrl & QDMA_DESC_DROP_MASK) {
+-					atomic64_inc(&dev->pon_stats.tx_packets_hw_dropped);
+-				} else {
+-					atomic64_inc(&dev->pon_stats.tx_packets_completed);
+-					atomic64_add(skb->len,
+-						     &dev->pon_stats.tx_bytes_completed);
++				WRITE_ONCE(desc->msg0, 0);
++				WRITE_ONCE(desc->msg1, 0);
++				q->queued--;
++
++				if (skb) {
++					batch[batch_cnt].buf = skb;
++					batch[batch_cnt].desc_ctrl = desc_ctrl;
++					batch[batch_cnt].is_xdpf = false;
++					batch_cnt++;
+ 				}
+ 			}
+-			txq = skb_get_tx_queue(skb->dev, skb);
+-
+-			if (dev)
+-				spin_lock_bh(&dev->txq_lock[qidx]);
+-			netdev_tx_completed_queue(txq, 1, skb->len);
+-			if (dev)
+-				spin_unlock_bh(&dev->txq_lock[qidx]);
+-
+-			dev_kfree_skb_any(skb);
+ 		}
+ 
+-		if (q->txq_stopped && q->ndesc - q->queued >= q->free_thr) {
+-			/* Since multiple net_device TX queues can share the
+-			 * same hw QDMA TX queue, there is no guarantee we have
+-			 * inflight packets queued in hw belonging to a
+-			 * net_device TX queue stopped in the xmit path.
+-			 * In order to avoid any potential net_device TX queue
+-			 * stall, we need to wake all the net_device TX queues
+-			 * feeding the same hw QDMA TX queue.
+-			 */
+-			airoha_qdma_wake_netdev_txqs(q);
+-		}
++		if (q->txq_stopped && q->ndesc - q->queued >= q->free_thr)
++			need_wake = true;
+ 
+-unlock:
+ 		spin_unlock_bh(&q->lock);
++
++		if (batch_cnt)
++			airoha_tx_flush_clean_batch(batch, batch_cnt, budget);
++
++		if (need_wake) {
++			spin_lock_bh(&q->lock);
++			if (q->txq_stopped &&
++			    q->ndesc - q->queued >= q->free_thr)
++				airoha_qdma_wake_netdev_txqs(q);
++			spin_unlock_bh(&q->lock);
++		}
+ 	}
+ 
+ 	if (done) {
+ 		int i, len = done >> 7;
++		u32 rem = done & 0x7f;
+ 
+ 		for (i = 0; i < len; i++)
+-			airoha_qdma_rmw(qdma, REG_IRQ_CLEAR_LEN(id),
+-					IRQ_CLEAR_LEN_MASK, 0x80);
+-		airoha_qdma_rmw(qdma, REG_IRQ_CLEAR_LEN(id),
+-				IRQ_CLEAR_LEN_MASK, (done & 0x7f));
++			airoha_qdma_wr(qdma, REG_IRQ_CLEAR_LEN(id), 0x80);
++		if (rem)
++			airoha_qdma_wr(qdma, REG_IRQ_CLEAR_LEN(id), rem);
+ 	}
+ 
+ 	if (done < budget && napi_complete_done(napi, done))
+-		airoha_qdma_irq_enable(&qdma->irq_banks[0], QDMA_INT_REG_IDX0,
++		airoha_qdma_irq_enable(airoha_qdma_tx_irq_bank(qdma, id),
++				       QDMA_INT_REG_IDX0,
+ 				       TX_DONE_INT_MASK(id));
+ 
+ 	return done;
+@@ -1839,8 +1959,11 @@ static int airoha_qdma_tx_irq_init(struct airoha_tx_irq_queue *irq_q,
+ 	airoha_qdma_wr(qdma, REG_TX_IRQ_BASE(id), dma_addr);
+ 	airoha_qdma_rmw(qdma, REG_TX_IRQ_CFG(id), TX_IRQ_DEPTH_MASK,
+ 			FIELD_PREP(TX_IRQ_DEPTH_MASK, size));
+-	airoha_qdma_rmw(qdma, REG_TX_IRQ_CFG(id), TX_IRQ_THR_MASK,
+-			FIELD_PREP(TX_IRQ_THR_MASK, 1));
++	if (id == 0)
++		airoha_qdma_set_tx_delay_int(qdma, 800, 64);
++	else
++		airoha_qdma_rmw(qdma, REG_TX_IRQ_CFG(id), TX_IRQ_THR_MASK,
++				FIELD_PREP(TX_IRQ_THR_MASK, 1));
+ 
+ 	return 0;
+ }
+@@ -2219,9 +2342,12 @@ static int airoha_qdma_hw_init(struct airoha_qdma *qdma)
+ 	}
+ 	/* setup tx irqs */
+ 	airoha_qdma_irq_enable(&qdma->irq_banks[0], QDMA_INT_REG_IDX0,
+-			       TX_COHERENT_LOW_INT_MASK | INT_TX_MASK);
++			       TX_COHERENT_LOW_INT_MASK);
+ 	airoha_qdma_irq_enable(&qdma->irq_banks[0], QDMA_INT_REG_IDX4,
+ 			       TX_COHERENT_HIGH_INT_MASK);
++	for (i = 0; i < ARRAY_SIZE(qdma->q_tx_irq); i++)
++		airoha_qdma_irq_enable(airoha_qdma_tx_irq_bank(qdma, i),
++				       QDMA_INT_REG_IDX0, TX_DONE_INT_MASK(i));
+ 
+ 	/* setup irq binding */
+ 	for (i = 0; i < ARRAY_SIZE(qdma->q_tx); i++) {
+@@ -3413,9 +3539,8 @@ netdev_tx_t airoha_dev_xmit_common(
+ 	}
+ 
+ 	if (netif_xmit_stopped(txq) || !netdev_xmit_more())
+-		airoha_qdma_rmw(qdma, REG_TX_CPU_IDX(qid),
+-				TX_RING_CPU_IDX_MASK,
+-				FIELD_PREP(TX_RING_CPU_IDX_MASK, index));
++		airoha_qdma_wr(qdma, REG_TX_CPU_IDX(qid),
++			       FIELD_PREP(TX_RING_CPU_IDX_MASK, index));
+ 
+ 	spin_unlock_bh(&q->lock);
+ 	rcu_read_unlock();
+@@ -4706,9 +4831,8 @@ static int airoha_xdp_submit_frame(struct airoha_gdm_dev *dev,
+ 
+ 	q->queued++;
+ 	if (kick)
+-		airoha_qdma_rmw(qdma, REG_TX_CPU_IDX(qid),
+-				TX_RING_CPU_IDX_MASK,
+-				FIELD_PREP(TX_RING_CPU_IDX_MASK, next_index));
++		airoha_qdma_wr(qdma, REG_TX_CPU_IDX(qid),
++			       FIELD_PREP(TX_RING_CPU_IDX_MASK, next_index));
+ 
+ 	spin_unlock_bh(&q->lock);
+ 	return 0;
+@@ -4820,10 +4944,9 @@ static int airoha_dev_xdp_xmit(struct net_device *netdev, int n,
+ 						  struct airoha_queue_entry,
+ 						  list);
+ 			next_index = next_e - q->entry;
+-			airoha_qdma_rmw(qdma, REG_TX_CPU_IDX(qid),
+-					TX_RING_CPU_IDX_MASK,
+-					FIELD_PREP(TX_RING_CPU_IDX_MASK,
+-						   next_index));
++			airoha_qdma_wr(qdma, REG_TX_CPU_IDX(qid),
++				       FIELD_PREP(TX_RING_CPU_IDX_MASK,
++						  next_index));
+ 		}
+ 		spin_unlock_bh(&q->lock);
+ 	}
+@@ -5105,6 +5228,8 @@ static int airoha_ethtool_get_coalesce(struct net_device *netdev,
+ 	ec->rx_coalesce_usecs = READ_ONCE(q->rx_usecs);
+ 	ec->rx_max_coalesced_frames = READ_ONCE(q->rx_max_frames);
+ 	ec->use_adaptive_rx_coalesce = READ_ONCE(q->rx_adaptive_coalesce);
++	ec->tx_coalesce_usecs = READ_ONCE(qdma->q_tx_irq[0].tx_usecs);
++	ec->tx_max_coalesced_frames = READ_ONCE(qdma->q_tx_irq[0].tx_max_frames);
+ 
+ 	return 0;
+ }
+@@ -5128,6 +5253,16 @@ static int airoha_ethtool_set_coalesce(struct net_device *netdev,
+ 				   "rx_max_coalesced_frames exceeds 255 hardware limit");
+ 		return -EINVAL;
+ 	}
++	if (ec->tx_coalesce_usecs > TX_DELAY_INT_MAX_USECS) {
++		NL_SET_ERR_MSG_MOD(extack,
++				   "tx_coalesce_usecs exceeds 5100 us hardware limit");
++		return -EINVAL;
++	}
++	if (ec->tx_max_coalesced_frames > TX_DELAY_INT_MAX_FRAMES) {
++		NL_SET_ERR_MSG_MOD(extack,
++				   "tx_max_coalesced_frames exceeds 255 hardware limit");
++		return -EINVAL;
++	}
+ 	if (ec->use_adaptive_rx_coalesce &&
+ 	    READ_ONCE(qdma->q_rx[0].rx_adaptive_coalesce) &&
+ 	    (ec->rx_coalesce_usecs != READ_ONCE(qdma->q_rx[0].rx_usecs) ||
+@@ -5157,13 +5292,18 @@ static int airoha_ethtool_set_coalesce(struct net_device *netdev,
+ 		}
+ 	}
+ 
++	airoha_qdma_set_tx_delay_int(qdma, ec->tx_coalesce_usecs,
++				     ec->tx_max_coalesced_frames);
++
+ 	return 0;
+ }
+ 
+ static const struct ethtool_ops airoha_ethtool_ops = {
+ 	.supported_coalesce_params = ETHTOOL_COALESCE_RX_USECS |
+ 				     ETHTOOL_COALESCE_RX_MAX_FRAMES |
+-				     ETHTOOL_COALESCE_USE_ADAPTIVE_RX,
++				     ETHTOOL_COALESCE_USE_ADAPTIVE_RX |
++				     ETHTOOL_COALESCE_TX_USECS |
++				     ETHTOOL_COALESCE_TX_MAX_FRAMES,
+ 	.get_drvinfo		= airoha_ethtool_get_drvinfo,
+ 	.get_eth_mac_stats      = airoha_ethtool_get_mac_stats,
+ 	.get_rmon_stats		= airoha_ethtool_get_rmon_stats,
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.h b/drivers/net/ethernet/airoha/airoha_eth.h
+index 4869c49..cda70bc 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -254,6 +254,8 @@ struct airoha_tx_irq_queue {
+ 
+ 	int size;
+ 	u32 *q;
++	u16 tx_usecs;
++	u16 tx_max_frames;
+ };
+ 
+ struct airoha_hw_stats {
+@@ -1020,6 +1022,7 @@ int airoha_ppe_hqos_replace(struct airoha_ppe *ppe, const char *buf);
+ void airoha_ppe_hqos_clear(struct airoha_ppe *ppe);
+ void airoha_ppe_hqos_dump(struct airoha_ppe *ppe, struct seq_file *m);
+ u32 airoha_qdma_encode_rx_delay_int(u16 usecs, u16 max_frames);
++u32 airoha_qdma_encode_tx_delay_int(u16 usecs, u16 max_frames, u16 *thr_out);
+ u32 airoha_xdp_max_mtu(void);
+ 
+ #endif /* AIROHA_ETH_H */
+diff --git a/drivers/net/ethernet/airoha/airoha_hwaccel_kunit.c b/drivers/net/ethernet/airoha/airoha_hwaccel_kunit.c
+index ab9c3dc..6d002e3 100644
+--- a/drivers/net/ethernet/airoha/airoha_hwaccel_kunit.c
++++ b/drivers/net/ethernet/airoha/airoha_hwaccel_kunit.c
+@@ -220,6 +220,28 @@ static void airoha_hwaccel_test_rx_delay_int_encoding(struct kunit *test)
+ 			255U);
+ }
+ 
++static void airoha_hwaccel_test_tx_delay_int_encoding(struct kunit *test)
++{
++	u16 thr = 0;
++	u32 ptime;
++
++	ptime = airoha_qdma_encode_tx_delay_int(0, 1, &thr);
++	KUNIT_EXPECT_EQ(test, ptime, 0U);
++	KUNIT_EXPECT_EQ(test, thr, (u16)1);
++
++	ptime = airoha_qdma_encode_tx_delay_int(40, 32, &thr);
++	KUNIT_EXPECT_EQ(test, (u32)FIELD_GET(TX_IRQ_PTIME_MASK, ptime), 2U);
++	KUNIT_EXPECT_EQ(test, thr, (u16)32);
++
++	ptime = airoha_qdma_encode_tx_delay_int(25, 0, &thr);
++	KUNIT_EXPECT_EQ(test, (u32)FIELD_GET(TX_IRQ_PTIME_MASK, ptime), 2U);
++	KUNIT_EXPECT_EQ(test, thr, (u16)16);
++
++	ptime = airoha_qdma_encode_tx_delay_int(60000, 1000, &thr);
++	KUNIT_EXPECT_EQ(test, (u32)FIELD_GET(TX_IRQ_PTIME_MASK, ptime), 255U);
++	KUNIT_EXPECT_EQ(test, thr, (u16)255);
++}
++
+ static void airoha_hwaccel_test_xdp_geometry(struct kunit *test)
+ {
+ 	u32 max_mtu = airoha_xdp_max_mtu();
+@@ -240,6 +262,7 @@ static struct kunit_case airoha_hwaccel_test_cases[] = {
+ 	KUNIT_CASE(airoha_hwaccel_test_qos_channel_validation),
+ 	KUNIT_CASE(airoha_hwaccel_test_hqos_parse_and_apply),
+ 	KUNIT_CASE(airoha_hwaccel_test_rx_delay_int_encoding),
++	KUNIT_CASE(airoha_hwaccel_test_tx_delay_int_encoding),
+ 	KUNIT_CASE(airoha_hwaccel_test_xdp_geometry),
+ 	{}
+ };
+diff --git a/drivers/net/ethernet/airoha/airoha_regs.h b/drivers/net/ethernet/airoha/airoha_regs.h
+index c5c8484..0eccee3 100644
+--- a/drivers/net/ethernet/airoha/airoha_regs.h
++++ b/drivers/net/ethernet/airoha/airoha_regs.h
+@@ -709,6 +709,13 @@
+ #define IRQ_ENTRY_LEN_MASK		GENMASK(27, 16)
+ #define IRQ_HEAD_IDX_MASK		GENMASK(11, 0)
+ 
++#define REG_TX_IRQ_PTIME		0x0060
++#define TX_IRQ_PTIME_MASK		GENMASK(15, 0)
++#define TX_DELAY_INT_TIME_UNIT_US	20
++#define TX_DELAY_INT_MAX_FRAMES		255
++#define TX_DELAY_INT_MAX_TICKS		255
++#define TX_DELAY_INT_MAX_USECS		(TX_DELAY_INT_MAX_TICKS * TX_DELAY_INT_TIME_UNIT_US)
++
+ #define REG_TX_RING_BASE(_n)	\
+ 	(((_n) < 8) ? 0x0100 + ((_n) << 5) : 0x0b00 + (((_n) - 8) << 5))
+ 

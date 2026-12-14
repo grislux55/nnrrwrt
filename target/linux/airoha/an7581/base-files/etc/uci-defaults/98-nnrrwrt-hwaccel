@@ -54,4 +54,14 @@ if [ -f /etc/config/bridger ] && uci -q get bridger.@defaults[0] >/dev/null 2>&1
 	fi
 fi
 
+if [ -f /etc/config/openssl ] && uci -q get openssl.devcrypto >/dev/null 2>&1; then
+	devcrypto_init="$(uci -q get openssl.devcrypto.nnrrwrt_init || true)"
+	if [ -z "$devcrypto_init" ]; then
+		uci -q set openssl.devcrypto.enabled='0'
+		uci -q set openssl.devcrypto.nnrrwrt_init='1'
+		uci -q commit openssl
+		[ -x /etc/init.d/openssl ] && /etc/init.d/openssl start >/dev/null 2>&1 || true
+	fi
+fi
+
 exit 0

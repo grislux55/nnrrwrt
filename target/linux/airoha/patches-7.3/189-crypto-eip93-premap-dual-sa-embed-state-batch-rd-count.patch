@@ -1,0 +1,394 @@
+From: NNRRWrt <dev@nnrrwrt.local>
+Subject: [PATCH] crypto: eip93: pre-allocate coherent dual SA records, embed sa_state in rctx, and batch CD/RD count updates
+
+Replace per-request dma_map_single() on ctx->sa_record and direction-bit
+mutation with a coherent encrypt/decrypt SA record pair allocated once at
+cra_init, eliminating leaked per-packet DMA mappings and encrypt/decrypt
+direction corruption on reused tfms. Embed sa_state on dedicated
+CRYPTO_DMA_ALIGN cachelines inside rctx to drop hot-path kzalloc/kfree
+and fix DMA_BIDIRECTIONAL direction symmetry. Batch CD_COUNT and
+RD_COUNT register updates once per request/drain instead of per
+descriptor.
+
+---
+diff --git a/drivers/crypto/inside-secure/eip93/eip93-aead.c b/drivers/crypto/inside-secure/eip93/eip93-aead.c
+index 2bbd0af..179614e 100644
+--- a/drivers/crypto/inside-secure/eip93/eip93-aead.c
++++ b/drivers/crypto/inside-secure/eip93/eip93-aead.c
+@@ -70,9 +70,13 @@ static int eip93_aead_cra_init(struct crypto_tfm *tfm)
+ 	ctx->type = tmpl->type;
+ 	ctx->set_assoc = true;
+ 
+-	ctx->sa_record = kzalloc_obj(*ctx->sa_record);
++	ctx->sa_record = dma_alloc_coherent(ctx->eip93->dev,
++					    2 * sizeof(*ctx->sa_record),
++					    &ctx->sa_record_base, GFP_KERNEL);
+ 	if (!ctx->sa_record)
+ 		return -ENOMEM;
++	ctx->sa_record_dec = ctx->sa_record + 1;
++	ctx->sa_record_dec_base = ctx->sa_record_base + sizeof(*ctx->sa_record);
+ 
+ 	return 0;
+ }
+@@ -81,9 +85,17 @@ static void eip93_aead_cra_exit(struct crypto_tfm *tfm)
+ {
+ 	struct eip93_crypto_ctx *ctx = crypto_tfm_ctx(tfm);
+ 
+-	dma_unmap_single(ctx->eip93->dev, ctx->sa_record_base,
+-			 sizeof(*ctx->sa_record), DMA_TO_DEVICE);
+-	kfree(ctx->sa_record);
++	dma_free_coherent(ctx->eip93->dev, 2 * sizeof(*ctx->sa_record),
++			  ctx->sa_record, ctx->sa_record_base);
++}
++
++static void eip93_aead_sync_sa_dec(struct eip93_crypto_ctx *ctx)
++{
++	*ctx->sa_record_dec = *ctx->sa_record;
++	ctx->sa_record_dec->sa_cmd0_word |= EIP93_SA_CMD_DIRECTION_IN;
++	ctx->sa_record_dec->sa_cmd1_word &= ~(EIP93_SA_CMD_COPY_PAD |
++					      EIP93_SA_CMD_COPY_DIGEST);
++	dma_wmb();
+ }
+ 
+ static int eip93_aead_setkey(struct crypto_aead *ctfm, const u8 *key,
+@@ -152,6 +164,7 @@ static int eip93_aead_setkey(struct crypto_aead *ctfm, const u8 *key,
+ 				ctx->authsize, sa_record->sa_i_digest,
+ 				sa_record->sa_o_digest, false);
+ 
++	eip93_aead_sync_sa_dec(ctx);
+ 	ctx->set_assoc = true;
+ 
+ 	return ret;
+@@ -167,6 +180,7 @@ static int eip93_aead_setauthsize(struct crypto_aead *ctfm,
+ 	ctx->sa_record->sa_cmd0_word &= ~EIP93_SA_CMD_DIGEST_LENGTH;
+ 	ctx->sa_record->sa_cmd0_word |= FIELD_PREP(EIP93_SA_CMD_DIGEST_LENGTH,
+ 						   ctx->authsize / sizeof(u32));
++	eip93_aead_sync_sa_dec(ctx);
+ 
+ 	return 0;
+ }
+@@ -179,23 +193,17 @@ static void eip93_aead_setassoc(struct eip93_crypto_ctx *ctx,
+ 	sa_record->sa_cmd1_word &= ~EIP93_SA_CMD_HASH_CRYPT_OFFSET;
+ 	sa_record->sa_cmd1_word |= FIELD_PREP(EIP93_SA_CMD_HASH_CRYPT_OFFSET,
+ 					      req->assoclen / sizeof(u32));
++	eip93_aead_sync_sa_dec(ctx);
+ 
+ 	ctx->assoclen = req->assoclen;
+ }
+ 
+-static int eip93_aead_crypt(struct aead_request *req)
++static int eip93_aead_crypt(struct aead_request *req, bool encrypt)
+ {
+ 	struct eip93_cipher_reqctx *rctx = aead_request_ctx(req);
+ 	struct crypto_async_request *async = &req->base;
+ 	struct eip93_crypto_ctx *ctx = crypto_tfm_ctx(req->base.tfm);
+ 	struct crypto_aead *aead = crypto_aead_reqtfm(req);
+-	int ret;
+-
+-	ctx->sa_record_base = dma_map_single(ctx->eip93->dev, ctx->sa_record,
+-					     sizeof(*ctx->sa_record), DMA_TO_DEVICE);
+-	ret = dma_mapping_error(ctx->eip93->dev, ctx->sa_record_base);
+-	if (ret)
+-		return ret;
+ 
+ 	rctx->textsize = req->cryptlen;
+ 	rctx->blksize = ctx->blksize;
+@@ -205,9 +213,10 @@ static int eip93_aead_crypt(struct aead_request *req)
+ 	rctx->sg_dst = req->dst;
+ 	rctx->ivsize = crypto_aead_ivsize(aead);
+ 	rctx->desc_flags = EIP93_DESC_AEAD;
+-	rctx->sa_record_base = ctx->sa_record_base;
++	rctx->sa_record_base = encrypt ? ctx->sa_record_base :
++					 ctx->sa_record_dec_base;
+ 
+-	if (IS_DECRYPT(rctx->flags))
++	if (!encrypt)
+ 		rctx->textsize -= rctx->authsize;
+ 
+ 	return eip93_aead_send_req(async);
+@@ -230,7 +239,7 @@ static int eip93_aead_encrypt(struct aead_request *req)
+ 		return -EINVAL;
+ 	}
+ 
+-	return eip93_aead_crypt(req);
++	return eip93_aead_crypt(req, true);
+ }
+ 
+ static int eip93_aead_decrypt(struct aead_request *req)
+@@ -238,10 +247,6 @@ static int eip93_aead_decrypt(struct aead_request *req)
+ 	struct eip93_crypto_ctx *ctx = crypto_tfm_ctx(req->base.tfm);
+ 	struct eip93_cipher_reqctx *rctx = aead_request_ctx(req);
+ 
+-	ctx->sa_record->sa_cmd0_word |= EIP93_SA_CMD_DIRECTION_IN;
+-	ctx->sa_record->sa_cmd1_word &= ~(EIP93_SA_CMD_COPY_PAD |
+-					  EIP93_SA_CMD_COPY_DIGEST);
+-
+ 	rctx->flags = ctx->flags;
+ 	rctx->flags |= EIP93_DECRYPT;
+ 	if (ctx->set_assoc) {
+@@ -254,7 +259,7 @@ static int eip93_aead_decrypt(struct aead_request *req)
+ 		return -EINVAL;
+ 	}
+ 
+-	return eip93_aead_crypt(req);
++	return eip93_aead_crypt(req, false);
+ }
+ 
+ /* Available authenc algorithms in this module */
+diff --git a/drivers/crypto/inside-secure/eip93/eip93-cipher.c b/drivers/crypto/inside-secure/eip93/eip93-cipher.c
+index 7c14652..4450da2 100644
+--- a/drivers/crypto/inside-secure/eip93/eip93-cipher.c
++++ b/drivers/crypto/inside-secure/eip93/eip93-cipher.c
+@@ -77,9 +77,15 @@ static int eip93_skcipher_cra_init(struct crypto_tfm *tfm)
+ 	ctx->eip93 = tmpl->eip93;
+ 	ctx->type = tmpl->type;
+ 
+-	ctx->sa_record = kzalloc_obj(*ctx->sa_record);
+-	if (!ctx->sa_record)
++	ctx->sa_record = dma_alloc_coherent(ctx->eip93->dev,
++					    2 * sizeof(*ctx->sa_record),
++					    &ctx->sa_record_base, GFP_KERNEL);
++	if (!ctx->sa_record) {
++		crypto_free_skcipher(ctx->fallback);
+ 		return -ENOMEM;
++	}
++	ctx->sa_record_dec = ctx->sa_record + 1;
++	ctx->sa_record_dec_base = ctx->sa_record_base + sizeof(*ctx->sa_record);
+ 
+ 	return 0;
+ }
+@@ -88,9 +94,8 @@ static void eip93_skcipher_cra_exit(struct crypto_tfm *tfm)
+ {
+ 	struct eip93_crypto_ctx *ctx = crypto_tfm_ctx(tfm);
+ 
+-	dma_unmap_single(ctx->eip93->dev, ctx->sa_record_base,
+-			 sizeof(*ctx->sa_record), DMA_TO_DEVICE);
+-	kfree(ctx->sa_record);
++	dma_free_coherent(ctx->eip93->dev, 2 * sizeof(*ctx->sa_record),
++			  ctx->sa_record, ctx->sa_record_base);
+ 
+ 	crypto_free_skcipher(ctx->fallback);
+ }
+@@ -157,6 +162,10 @@ static int eip93_skcipher_setkey(struct crypto_skcipher *ctfm, const u8 *key,
+ 	ctx->sa_nonce = nonce;
+ 	sa_record->sa_nonce = nonce;
+ 
++	*ctx->sa_record_dec = *sa_record;
++	ctx->sa_record_dec->sa_cmd0_word |= EIP93_SA_CMD_DIRECTION_IN;
++	dma_wmb();
++
+ 	return 0;
+ }
+ 
+@@ -167,7 +176,6 @@ static int eip93_skcipher_crypt(struct skcipher_request *req, bool encrypt)
+ 	struct eip93_crypto_ctx *ctx = crypto_tfm_ctx(req->base.tfm);
+ 	struct crypto_skcipher *skcipher = crypto_skcipher_reqtfm(req);
+ 	bool fallback = eip93_skcipher_is_fallback(req->base.tfm, rctx->flags);
+-	int ret;
+ 
+ 	if (!req->cryptlen)
+ 		return 0;
+@@ -196,12 +204,6 @@ static int eip93_skcipher_crypt(struct skcipher_request *req, bool encrypt)
+ 				 crypto_skcipher_decrypt(&rctx->fallback_req);
+ 	}
+ 
+-	ctx->sa_record_base = dma_map_single(ctx->eip93->dev, ctx->sa_record,
+-					     sizeof(*ctx->sa_record), DMA_TO_DEVICE);
+-	ret = dma_mapping_error(ctx->eip93->dev, ctx->sa_record_base);
+-	if (ret)
+-		return ret;
+-
+ 	rctx->assoclen = 0;
+ 	rctx->textsize = req->cryptlen;
+ 	rctx->authsize = 0;
+@@ -210,7 +212,8 @@ static int eip93_skcipher_crypt(struct skcipher_request *req, bool encrypt)
+ 	rctx->ivsize = crypto_skcipher_ivsize(skcipher);
+ 	rctx->blksize = ctx->blksize;
+ 	rctx->desc_flags = EIP93_DESC_SKCIPHER;
+-	rctx->sa_record_base = ctx->sa_record_base;
++	rctx->sa_record_base = encrypt ? ctx->sa_record_base :
++					 ctx->sa_record_dec_base;
+ 
+ 	return eip93_skcipher_send_req(async);
+ }
+@@ -229,13 +232,10 @@ static int eip93_skcipher_encrypt(struct skcipher_request *req)
+ 
+ static int eip93_skcipher_decrypt(struct skcipher_request *req)
+ {
+-	struct eip93_crypto_ctx *ctx = crypto_tfm_ctx(req->base.tfm);
+ 	struct eip93_cipher_reqctx *rctx = skcipher_request_ctx(req);
+ 	struct eip93_alg_template *tmpl = container_of(req->base.tfm->__crt_alg,
+ 				struct eip93_alg_template, alg.skcipher.base);
+ 
+-	ctx->sa_record->sa_cmd0_word |= EIP93_SA_CMD_DIRECTION_IN;
+-
+ 	rctx->flags = tmpl->flags;
+ 	rctx->flags |= EIP93_DECRYPT;
+ 
+diff --git a/drivers/crypto/inside-secure/eip93/eip93-cipher.h b/drivers/crypto/inside-secure/eip93/eip93-cipher.h
+index cedcbcd..43105cd 100644
+--- a/drivers/crypto/inside-secure/eip93/eip93-cipher.h
++++ b/drivers/crypto/inside-secure/eip93/eip93-cipher.h
+@@ -9,14 +9,17 @@
+ #define _EIP93_CIPHER_H_
+ 
+ #include "eip93-main.h"
++#include "eip93-regs.h"
+ 
+ struct eip93_crypto_ctx {
+ 	struct eip93_device		*eip93;
+ 	u32				flags;
+ 	struct sa_record		*sa_record;
++	struct sa_record		*sa_record_dec;
+ 	u32				sa_nonce;
+ 	int				blksize;
+ 	dma_addr_t			sa_record_base;
++	dma_addr_t			sa_record_dec_base;
+ 	/* AEAD specific */
+ 	unsigned int			authsize;
+ 	unsigned int			assoclen;
+@@ -27,7 +30,9 @@ struct eip93_crypto_ctx {
+ };
+ 
+ struct eip93_cipher_reqctx {
+-	u16				desc_flags;
++	/* Keep DMA-mapped sa_state isolated on its own cachelines. */
++	struct sa_state			sa_state_buf __aligned(CRYPTO_DMA_ALIGN);
++	u16				desc_flags __aligned(CRYPTO_DMA_ALIGN);
+ 	u16				flags;
+ 	unsigned int			blksize;
+ 	unsigned int			ivsize;
+diff --git a/drivers/crypto/inside-secure/eip93/eip93-common.c b/drivers/crypto/inside-secure/eip93/eip93-common.c
+index dacf586..5fb1ce6 100644
+--- a/drivers/crypto/inside-secure/eip93/eip93-common.c
++++ b/drivers/crypto/inside-secure/eip93/eip93-common.c
+@@ -392,6 +392,7 @@ static int eip93_scatter_combine(struct eip93_device *eip93,
+ 	u32 src_addr, dst_addr, len, n;
+ 	bool nextin = false;
+ 	bool nextout = false;
++	u32 submitted = 0;
+ 	int offsetout = 0;
+ 	int err;
+ 
+@@ -501,10 +502,16 @@ again:
+ 				     EIP93_RING_BUSY_DELAY * 2);
+ 			goto again;
+ 		}
+-		/* Writing new descriptor count starts DMA action */
+-		writel(1, eip93->base + EIP93_REG_PE_CD_COUNT);
++		submitted++;
++		if (unlikely(submitted == 255)) {
++			writel(submitted, eip93->base + EIP93_REG_PE_CD_COUNT);
++			submitted = 0;
++		}
+ 	} while (n);
+ 
++	if (submitted)
++		writel(submitted, eip93->base + EIP93_REG_PE_CD_COUNT);
++
+ 	return -EINPROGRESS;
+ }
+ 
+@@ -533,9 +540,8 @@ int eip93_send_req(struct crypto_async_request *async,
+ 
+ 	memcpy(iv, reqiv, rctx->ivsize);
+ 
+-	rctx->sa_state = kzalloc_obj(*rctx->sa_state);
+-	if (!rctx->sa_state)
+-		return -ENOMEM;
++	rctx->sa_state = &rctx->sa_state_buf;
++	memset(rctx->sa_state, 0, sizeof(*rctx->sa_state));
+ 
+ 	sa_state = rctx->sa_state;
+ 
+@@ -572,7 +578,7 @@ int eip93_send_req(struct crypto_async_request *async,
+ 
+ 			rctx->sa_state_ctr_base = dma_map_single(eip93->dev, rctx->sa_state_ctr,
+ 								 sizeof(*rctx->sa_state_ctr),
+-								 DMA_TO_DEVICE);
++								 DMA_BIDIRECTIONAL);
+ 			err = dma_mapping_error(eip93->dev, rctx->sa_state_ctr_base);
+ 			if (err)
+ 				goto free_sa_state_ctr;
+@@ -580,7 +586,7 @@ int eip93_send_req(struct crypto_async_request *async,
+ 	}
+ 
+ 	rctx->sa_state_base = dma_map_single(eip93->dev, rctx->sa_state,
+-					     sizeof(*rctx->sa_state), DMA_TO_DEVICE);
++					     sizeof(*rctx->sa_state), DMA_BIDIRECTIONAL);
+ 	err = dma_mapping_error(eip93->dev, rctx->sa_state_base);
+ 	if (err)
+ 		goto free_sa_state_ctr_dma;
+@@ -623,15 +629,14 @@ free_sa_state_ctr_dma:
+ 	if (rctx->sa_state_ctr)
+ 		dma_unmap_single(eip93->dev, rctx->sa_state_ctr_base,
+ 				 sizeof(*rctx->sa_state_ctr),
+-				 DMA_TO_DEVICE);
++				 DMA_BIDIRECTIONAL);
+ free_sa_state_ctr:
+ 	kfree(rctx->sa_state_ctr);
+-	if (rctx->sa_state)
++	if (rctx->sa_state && !dma_mapping_error(eip93->dev, rctx->sa_state_base))
+ 		dma_unmap_single(eip93->dev, rctx->sa_state_base,
+ 				 sizeof(*rctx->sa_state),
+-				 DMA_TO_DEVICE);
++				 DMA_BIDIRECTIONAL);
+ free_sa_state:
+-	kfree(rctx->sa_state);
+ 
+ 	return err;
+ }
+@@ -686,18 +691,17 @@ void eip93_handle_result(struct eip93_device *eip93, struct eip93_cipher_reqctx
+ 	if (rctx->sa_state_ctr)
+ 		dma_unmap_single(eip93->dev, rctx->sa_state_ctr_base,
+ 				 sizeof(*rctx->sa_state_ctr),
+-				 DMA_FROM_DEVICE);
++				 DMA_BIDIRECTIONAL);
+ 
+ 	if (rctx->sa_state)
+ 		dma_unmap_single(eip93->dev, rctx->sa_state_base,
+ 				 sizeof(*rctx->sa_state),
+-				 DMA_FROM_DEVICE);
++				 DMA_BIDIRECTIONAL);
+ 
+ 	if (!IS_ECB(rctx->flags))
+ 		memcpy(reqiv, rctx->sa_state->state_iv, rctx->ivsize);
+ 
+ 	kfree(rctx->sa_state_ctr);
+-	kfree(rctx->sa_state);
+ }
+ 
+ int eip93_hmac_setkey(u32 ctx_flags, const u8 *key, unsigned int keylen,
+diff --git a/drivers/crypto/inside-secure/eip93/eip93-main.c b/drivers/crypto/inside-secure/eip93/eip93-main.c
+index a4b93ec..825c2ce 100644
+--- a/drivers/crypto/inside-secure/eip93/eip93-main.c
++++ b/drivers/crypto/inside-secure/eip93/eip93-main.c
+@@ -233,9 +233,6 @@ get_more:
+ 		desc_flags = FIELD_GET(EIP93_PE_USER_ID_DESC_FLAGS, rdesc->user_id);
+ 		crypto_idr = FIELD_GET(EIP93_PE_USER_ID_CRYPTO_IDR, rdesc->user_id);
+ 
+-		writel(1, eip93->base + EIP93_REG_PE_RD_COUNT);
+-		eip93_irq_clear(eip93, EIP93_INT_RDR_THRESH);
+-
+ 		handled++;
+ 		left--;
+ 
+@@ -245,6 +242,18 @@ get_more:
+ 		}
+ 	}
+ 
++	if (handled) {
++		int rem = handled;
++
++		while (rem > 0) {
++			int chunk = min(rem, 255);
++
++			writel(chunk, eip93->base + EIP93_REG_PE_RD_COUNT);
++			rem -= chunk;
++		}
++		eip93_irq_clear(eip93, EIP93_INT_RDR_THRESH);
++	}
++
+ 	if (!last_entry)
+ 		goto get_more;
+ 

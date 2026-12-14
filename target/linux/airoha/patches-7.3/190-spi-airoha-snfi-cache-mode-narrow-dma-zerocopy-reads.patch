@@ -1,0 +1,168 @@
+From: NNRRWrt <dev@nnrrwrt.local>
+Subject: [PATCH] spi: airoha-snfi: cache controller mode, narrow DMA sync to bytes, and allow zero-copy aligned dirmap DMA
+
+Track active SPI_MODE_MANUAL/DMA state on struct airoha_snand_ctrl to
+avoid repeating regmap mode switches across consecutive exec_op polls
+and dirmap operations. Map only the rounded transfer size instead of the
+full 4352-byte bounce buffer, and perform direct zero-copy DMA when the
+caller buffer is 16-byte aligned, full-size, and linearly mapped.
+
+---
+diff --git a/drivers/spi/spi-airoha-snfi.c b/drivers/spi/spi-airoha-snfi.c
+--- a/drivers/spi/spi-airoha-snfi.c
++++ b/drivers/spi/spi-airoha-snfi.c
+@@ -19,6 +19,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/property.h>
+ #include <linux/regmap.h>
++#include <linux/sched/task_stack.h>
+ #include <linux/sizes.h>
+ #include <linux/spi/spi.h>
+ #include <linux/spi/spi-mem.h>
+@@ -223,6 +224,7 @@
+ 	struct regmap *regmap_ctrl;
+ 	struct regmap *regmap_nfi;
+ 	struct clk *spi_clk;
++	enum airoha_snand_mode mode;
+ };
+ 
+ static int airoha_snand_set_fifo_op(struct airoha_snand_ctrl *as_ctrl,
+@@ -335,6 +337,9 @@
+ {
+ 	int err;
+ 
++	if (as_ctrl->mode == mode)
++		return 0;
++
+ 	switch (mode) {
+ 	case SPI_MODE_MANUAL: {
+ 		u32 val;
+@@ -389,7 +394,13 @@
+ 		break;
+ 	}
+ 
+-	return regmap_write(as_ctrl->regmap_ctrl, REG_SPI_CTRL_DUMMY, 0);
++	err = regmap_write(as_ctrl->regmap_ctrl, REG_SPI_CTRL_DUMMY, 0);
++	if (err)
++		as_ctrl->mode = SPI_MODE_AUTO;
++	else
++		as_ctrl->mode = mode;
++
++	return err;
+ }
+ 
+ static int airoha_snand_write_data(struct airoha_snand_ctrl *as_ctrl,
+@@ -560,6 +571,8 @@
+ 	u8 *txrx_buf = spi_get_ctldata(spi);
+ 	dma_addr_t dma_addr;
+ 	u32 val, rd_mode, opcode;
++	bool direct;
++	u8 *dma_buf;
+ 	size_t bytes;
+ 	int err;
+ 
+@@ -641,7 +654,12 @@
+ 	if (err)
+ 		goto error_dma_mode_off;
+ 
+-	dma_addr = dma_map_single(as_ctrl->dev, txrx_buf, SPI_NAND_CACHE_SIZE,
++	direct = !offs && len == bytes &&
++		 IS_ALIGNED((uintptr_t)buf, 16) &&
++		 virt_addr_valid(buf) && !object_is_on_stack(buf);
++	dma_buf = direct ? buf : txrx_buf;
++
++	dma_addr = dma_map_single(as_ctrl->dev, dma_buf, bytes,
+ 				  DMA_FROM_DEVICE);
+ 	err = dma_mapping_error(as_ctrl->dev, dma_addr);
+ 	if (err)
+@@ -727,20 +745,18 @@
+ 	/* DMA read need delay for data ready from controller to DRAM */
+ 	udelay(1);
+ 
+-	dma_unmap_single(as_ctrl->dev, dma_addr, SPI_NAND_CACHE_SIZE,
++	dma_unmap_single(as_ctrl->dev, dma_addr, bytes,
+ 			 DMA_FROM_DEVICE);
+-	err = airoha_snand_set_mode(as_ctrl, SPI_MODE_MANUAL);
+-	if (err < 0)
+-		return err;
+-
+-	memcpy(buf, txrx_buf + offs, len);
++	if (!direct)
++		memcpy(buf, txrx_buf + offs, len);
+ 
+ 	return len;
+ 
+ error_dma_unmap:
+-	dma_unmap_single(as_ctrl->dev, dma_addr, SPI_NAND_CACHE_SIZE,
++	dma_unmap_single(as_ctrl->dev, dma_addr, bytes,
+ 			 DMA_FROM_DEVICE);
+ error_dma_mode_off:
++	as_ctrl->mode = SPI_MODE_AUTO;
+ 	airoha_snand_set_mode(as_ctrl, SPI_MODE_MANUAL);
+ 	return err;
+ }
+@@ -753,6 +769,8 @@
+ 	struct airoha_snand_ctrl *as_ctrl;
+ 	dma_addr_t dma_addr;
+ 	u32 wr_mode, val, opcode;
++	bool direct;
++	const u8 *dma_buf;
+ 	size_t bytes;
+ 	int err;
+ 
+@@ -776,11 +794,19 @@
+ 		return -EOPNOTSUPP;
+ 	}
+ 
+-	if (offs > 0)
+-		memset(txrx_buf, 0xff, offs);
+-	memcpy(txrx_buf + offs, buf, len);
+-	if (bytes > offs + len)
+-		memset(txrx_buf + offs + len, 0xff, bytes - offs - len);
++	direct = !offs && len == bytes &&
++		 IS_ALIGNED((uintptr_t)buf, 16) &&
++		 virt_addr_valid(buf) && !object_is_on_stack(buf);
++	if (direct) {
++		dma_buf = buf;
++	} else {
++		if (offs > 0)
++			memset(txrx_buf, 0xff, offs);
++		memcpy(txrx_buf + offs, buf, len);
++		if (bytes > offs + len)
++			memset(txrx_buf + offs + len, 0xff, bytes - offs - len);
++		dma_buf = txrx_buf;
++	}
+ 
+ 	err = airoha_snand_set_mode(as_ctrl, SPI_MODE_DMA);
+ 	if (err < 0)
+@@ -830,7 +856,7 @@
+ 	if (err)
+ 		goto error_dma_mode_off;
+ 
+-	dma_addr = dma_map_single(as_ctrl->dev, txrx_buf, SPI_NAND_CACHE_SIZE,
++	dma_addr = dma_map_single(as_ctrl->dev, (void *)dma_buf, bytes,
+ 				  DMA_TO_DEVICE);
+ 	err = dma_mapping_error(as_ctrl->dev, dma_addr);
+ 	if (err)
+@@ -913,18 +939,16 @@
+ 	if (err)
+ 		goto error_dma_unmap;
+ 
+-	dma_unmap_single(as_ctrl->dev, dma_addr, SPI_NAND_CACHE_SIZE,
++	dma_unmap_single(as_ctrl->dev, dma_addr, bytes,
+ 			 DMA_TO_DEVICE);
+-	err = airoha_snand_set_mode(as_ctrl, SPI_MODE_MANUAL);
+-	if (err < 0)
+-		return err;
+ 
+ 	return len;
+ 
+ error_dma_unmap:
+-	dma_unmap_single(as_ctrl->dev, dma_addr, SPI_NAND_CACHE_SIZE,
++	dma_unmap_single(as_ctrl->dev, dma_addr, bytes,
+ 			 DMA_TO_DEVICE);
+ error_dma_mode_off:
++	as_ctrl->mode = SPI_MODE_AUTO;
+ 	airoha_snand_set_mode(as_ctrl, SPI_MODE_MANUAL);
+ 	return err;
+ }

@@ -1,0 +1,385 @@
+From: NNRRWrt <dev@nnrrwrt.local>
+Subject: [PATCH] net: airoha: shard TX rings per CPU, align slow-path/XDP QoS channels, and batch XDP TX
+
+Decouple QDMA TX descriptor ring selection from hardware QoS channel
+selection so all 4 CPUs transmit lock-free across disjoint per-port TX
+rings (lan4 0..3, lan1 8..11, lan5 12..15, lan2 16..19, lan3 24..27,
+pon0 16..19) while honoring HWQoS port channels and skb->priority.
+Defer XDP_TX doorbells until the end of the RX NAPI poll budget and
+acquire q->lock once per ndo_xdp_xmit batch.
+
+---
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
+index 5aa015e..2f7a353 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -1047,7 +1047,9 @@ airoha_qdma_get_gdm_dev(struct airoha_eth *eth, struct airoha_qdma_desc *desc)
+ 
+ static int airoha_xdp_xmit_tx(struct airoha_gdm_dev *dev,
+ 			      struct airoha_qdma *qdma,
+-			      struct xdp_buff *xdp, struct page *page);
++			      struct xdp_buff *xdp, struct page *page,
++			      u32 *kick_mask);
++static void airoha_xdp_kick_tx_rings(struct airoha_qdma *qdma, u32 kick_mask);
+ 
+ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget,
+ 				  bool *xdp_redir)
+@@ -1056,6 +1058,7 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget,
+ 	struct airoha_qdma *qdma = q->qdma;
+ 	struct airoha_eth *eth = qdma->eth;
+ 	int qid = q - &qdma->q_rx[0];
++	u32 xdp_tx_kick_mask = 0;
+ 	int done = 0;
+ 
+ 	while (q->queued && done < budget) {
+@@ -1162,7 +1165,8 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget,
+ 					break;
+ 				case XDP_TX:
+ 					if (airoha_xdp_xmit_tx(dev, qdma,
+-							       &xdp, page)) {
++							       &xdp, page,
++							       &xdp_tx_kick_mask)) {
+ 						page_pool_recycle_direct(
+ 							q->page_pool, page);
+ 						netdev->stats.rx_dropped++;
+@@ -1281,6 +1285,8 @@ free_frag:
+ 		}
+ 		page_pool_put_full_page(q->page_pool, page, true);
+ 	}
++	if (unlikely(xdp_tx_kick_mask))
++		airoha_xdp_kick_tx_rings(qdma, xdp_tx_kick_mask);
+ 	airoha_qdma_fill_rx_queue(q);
+ 
+ 	return done;
+@@ -3247,24 +3253,39 @@ static int airoha_dev_change_mtu(struct net_device *netdev, int mtu)
+ 	return 0;
+ }
+ 
++u16 airoha_dev_select_tx_ring(bool is_dsa, int dsa_port, int port_id, int nbq,
++			      unsigned int cpu, u16 real_num_tx_queues)
++{
++	u16 group, slot, queue;
++
++	if (is_dsa) {
++		group = (dsa_port >= 0 ? dsa_port : 0) %
++			AIROHA_DEFAULT_QOS_CHANNELS;
++		slot = cpu & 3;
++	} else if (port_id == AIROHA_GDM4_IDX) {
++		group = 1;
++		slot = (nbq & 1) * 4 + (cpu & 3);
++	} else {
++		group = (port_id + nbq) % AIROHA_DEFAULT_QOS_CHANNELS;
++		slot = cpu & 3;
++	}
++
++	queue = group * AIROHA_NUM_QOS_QUEUES + slot;
++	return queue < real_num_tx_queues ? queue : 0;
++}
++
+ static u16 airoha_dev_select_queue(struct net_device *netdev,
+ 				   struct sk_buff *skb,
+ 				   struct net_device *sb_dev)
+ {
+ 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+ 	struct airoha_gdm_port *port = dev->port;
+-	int queue, channel;
+-
+-	/* For dsa device select QoS channel according to the dsa user port
+-	 * index, rely on port id otherwise. Select QoS queue based on the
+-	 * skb priority.
+-	 */
+-	channel = netdev_uses_dsa(netdev) ? skb_get_queue_mapping(skb) : port->id;
+-	channel = channel % AIROHA_DEFAULT_QOS_CHANNELS;
+-	queue = skb->priority % AIROHA_NUM_QOS_QUEUES;
+-	queue = channel * AIROHA_NUM_QOS_QUEUES + queue;
++	bool is_dsa = netdev_uses_dsa(netdev);
++	int dsa_port = is_dsa ? skb_get_queue_mapping(skb) : -1;
+ 
+-	return queue < netdev->real_num_tx_queues ? queue : 0;
++	return airoha_dev_select_tx_ring(is_dsa, dsa_port, port->id, dev->nbq,
++					 raw_smp_processor_id(),
++					 netdev->real_num_tx_queues);
+ }
+ 
+ static u32 airoha_get_dsa_tag(struct sk_buff *skb, struct net_device *dev)
+@@ -3388,15 +3409,26 @@ netdev_tx_t airoha_dev_xmit_common(
+ 		u16 qmap = skb_get_queue_mapping(skb);
+ 		u8 tx_chan, tx_queue;
+ 
++		tag = airoha_get_dsa_tag(skb, owner_netdev);
++		tx_queue = skb->priority % AIROHA_NUM_QOS_QUEUES;
+ 		if (qmap >= AIROHA_NUM_TX_RING &&
+ 		    qmap < AIROHA_NUM_NETDEV_TX_RINGS) {
+ 			tx_chan = qmap - AIROHA_NUM_TX_RING;
+-			tx_queue = skb->priority % AIROHA_NUM_QOS_QUEUES;
++		} else if (netdev_uses_dsa(owner_netdev)) {
++			u8 pmask = tag & 0xff;
++			int dsa_port = (pmask && is_power_of_2(pmask)) ?
++				       __ffs(pmask) : -1;
++
++			tx_chan = dsa_port >= 0 ?
++				  airoha_ppe_select_port_channel(dsa_port,
++								 dev->port->id,
++								 dev->nbq) :
++				  (qid / AIROHA_NUM_QOS_QUEUES);
+ 		} else {
+-			tx_chan = qid / AIROHA_NUM_QOS_QUEUES;
+-			tx_queue = qid % AIROHA_NUM_QOS_QUEUES;
++			tx_chan = airoha_ppe_select_port_channel(-1,
++								 dev->port->id,
++								 dev->nbq);
+ 		}
+-		tag = airoha_get_dsa_tag(skb, owner_netdev);
+ 		msg0 = FIELD_PREP(QDMA_ETH_TXMSG_CHAN_MASK, tx_chan) |
+ 		       FIELD_PREP(QDMA_ETH_TXMSG_QUEUE_MASK, tx_queue) |
+ 		       FIELD_PREP(QDMA_ETH_TXMSG_SP_TAG_MASK, tag);
+@@ -4754,11 +4786,13 @@ static int airoha_xdp_build_tx_msg(struct airoha_gdm_dev *dev, int qid,
+ 						     pon_tag));
+ 		nboq = channel;
+ 	} else {
+-		u8 tx_chan = qid / AIROHA_NUM_QOS_QUEUES;
+-		u8 tx_queue = qid % AIROHA_NUM_QOS_QUEUES;
++		u8 tx_chan = netdev_uses_dsa(netdev_from_priv(dev)) ?
++			     (qid / AIROHA_NUM_QOS_QUEUES) :
++			     airoha_ppe_select_port_channel(-1, dev->port->id,
++							    dev->nbq);
+ 
+ 		msg0 = FIELD_PREP(QDMA_ETH_TXMSG_CHAN_MASK, tx_chan) |
+-		       FIELD_PREP(QDMA_ETH_TXMSG_QUEUE_MASK, tx_queue);
++		       FIELD_PREP(QDMA_ETH_TXMSG_QUEUE_MASK, 0);
+ 		nboq = dev->nbq;
+ 	}
+ 
+@@ -4778,13 +4812,40 @@ static int airoha_xdp_build_tx_msg(struct airoha_gdm_dev *dev, int qid,
+ static int airoha_xdp_select_txq(struct airoha_gdm_dev *dev,
+ 				 struct airoha_qdma *qdma)
+ {
+-	u16 chan = dev->port->id % AIROHA_DEFAULT_QOS_CHANNELS;
+-	u16 queue = smp_processor_id() % AIROHA_NUM_QOS_QUEUES;
+-	u16 qmap = chan * AIROHA_NUM_QOS_QUEUES + queue;
++	struct net_device *netdev = netdev_from_priv(dev);
++	u16 qmap = airoha_dev_select_tx_ring(netdev_uses_dsa(netdev), 0,
++					     dev->port->id, dev->nbq,
++					     raw_smp_processor_id(),
++					     AIROHA_NUM_TX_RING);
+ 
+ 	return airoha_qdma_get_txq(qdma, qmap);
+ }
+ 
++static void airoha_xdp_kick_tx_rings(struct airoha_qdma *qdma, u32 kick_mask)
++{
++	unsigned long mask = kick_mask;
++	unsigned int qid;
++
++	for_each_set_bit(qid, &mask, AIROHA_NUM_TX_RING) {
++		struct airoha_queue *q = &qdma->q_tx[qid];
++
++		spin_lock_bh(&q->lock);
++		if (!list_empty(&q->tx_list)) {
++			struct airoha_queue_entry *next_e;
++			u16 next_index;
++
++			next_e = list_first_entry(&q->tx_list,
++						  struct airoha_queue_entry,
++						  list);
++			next_index = next_e - q->entry;
++			airoha_qdma_wr(qdma, REG_TX_CPU_IDX(qid),
++				       FIELD_PREP(TX_RING_CPU_IDX_MASK,
++						  next_index));
++		}
++		spin_unlock_bh(&q->lock);
++	}
++}
++
+ static int airoha_xdp_submit_frame(struct airoha_gdm_dev *dev,
+ 				   struct airoha_qdma *qdma, int qid,
+ 				   struct xdp_frame *xdpf, dma_addr_t addr,
+@@ -4840,7 +4901,8 @@ static int airoha_xdp_submit_frame(struct airoha_gdm_dev *dev,
+ 
+ static int airoha_xdp_xmit_tx(struct airoha_gdm_dev *dev,
+ 			      struct airoha_qdma *qdma,
+-			      struct xdp_buff *xdp, struct page *page)
++			      struct xdp_buff *xdp, struct page *page,
++			      u32 *kick_mask)
+ {
+ 	struct airoha_eth *eth = dev->eth;
+ 	struct xdp_frame *xdpf;
+@@ -4868,8 +4930,11 @@ static int airoha_xdp_xmit_tx(struct airoha_gdm_dev *dev,
+ 	addr = page_pool_get_dma_addr(page) + (xdpf->data - page_address(page));
+ 	dma_sync_single_for_device(eth->dev, addr, len, DMA_BIDIRECTIONAL);
+ 
+-	return airoha_xdp_submit_frame(dev, qdma, qid, xdpf, addr, len,
+-				       AIROHA_DMA_PAGE_POOL, msg0, msg1, true);
++	err = airoha_xdp_submit_frame(dev, qdma, qid, xdpf, addr, len,
++				      AIROHA_DMA_PAGE_POOL, msg0, msg1, false);
++	if (!err)
++		*kick_mask |= BIT(qid);
++	return err;
+ }
+ 
+ static int airoha_dev_xdp_xmit(struct net_device *netdev, int n,
+@@ -4878,7 +4943,9 @@ static int airoha_dev_xdp_xmit(struct net_device *netdev, int n,
+ 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+ 	struct airoha_eth *eth = dev->eth;
+ 	struct airoha_qdma *qdma;
++	struct airoha_queue *q;
+ 	u32 msg0, msg1;
++	u16 next_index = 0;
+ 	int i, qid, nxmit = 0;
+ 
+ 	if (unlikely(flags & ~XDP_XMIT_FLAGS_MASK))
+@@ -4900,15 +4967,34 @@ static int airoha_dev_xdp_xmit(struct net_device *netdev, int n,
+ 		return 0;
+ 	}
+ 
++	q = &qdma->q_tx[qid];
++	if (unlikely(!q->ndesc)) {
++		rcu_read_unlock();
++		return -ENODEV;
++	}
++
++	spin_lock_bh(&q->lock);
++	if (unlikely(q->flushing)) {
++		spin_unlock_bh(&q->lock);
++		rcu_read_unlock();
++		return 0;
++	}
++
+ 	for (i = 0; i < n; i++) {
+ 		struct xdp_frame *xdpf = frames[i];
++		struct airoha_queue_entry *e, *next_e;
++		struct airoha_qdma_desc *desc;
+ 		dma_addr_t addr;
+ 		u32 len = xdpf->len;
+-		bool kick;
++		u32 val;
++		u16 index;
+ 
+ 		if (unlikely(xdp_frame_has_frags(xdpf)))
+ 			break;
+ 
++		if (unlikely(q->queued + 1 >= q->ndesc))
++			break;
++
+ 		if (test_bit(AIROHA_DEV_F_PON, &dev->flags) &&
+ 		    unlikely(len < ETH_ZLEN)) {
+ 			if (xdpf->frame_sz <
+@@ -4922,35 +5008,40 @@ static int airoha_dev_xdp_xmit(struct net_device *netdev, int n,
+ 		if (unlikely(dma_mapping_error(eth->dev, addr)))
+ 			break;
+ 
+-		kick = (flags & XDP_XMIT_FLUSH) && (i == n - 1);
+-		if (airoha_xdp_submit_frame(dev, qdma, qid, xdpf, addr, len,
+-					    AIROHA_DMA_MAP_SINGLE, msg0, msg1,
+-					    kick)) {
+-			dma_unmap_single(eth->dev, addr, len, DMA_TO_DEVICE);
+-			break;
+-		}
+-		nxmit++;
+-	}
++		e = list_first_entry(&q->tx_list, struct airoha_queue_entry,
++				     list);
++		list_del_init(&e->list);
++		index = e - q->entry;
+ 
+-	if (nxmit && (flags & XDP_XMIT_FLUSH) && nxmit < n) {
+-		struct airoha_queue *q = &qdma->q_tx[qid];
++		next_e = list_first_entry(&q->tx_list,
++					  struct airoha_queue_entry, list);
++		next_index = next_e - q->entry;
+ 
+-		spin_lock_bh(&q->lock);
+-		if (!list_empty(&q->tx_list)) {
+-			struct airoha_queue_entry *next_e;
+-			u16 next_index;
++		e->xdpf = xdpf;
++		e->tx_type = AIROHA_TX_TYPE_XDPF;
++		e->dma_type = AIROHA_DMA_MAP_SINGLE;
++		e->dma_addr = addr;
++		e->dma_len = len;
+ 
+-			next_e = list_first_entry(&q->tx_list,
+-						  struct airoha_queue_entry,
+-						  list);
+-			next_index = next_e - q->entry;
+-			airoha_qdma_wr(qdma, REG_TX_CPU_IDX(qid),
+-				       FIELD_PREP(TX_RING_CPU_IDX_MASK,
+-						  next_index));
+-		}
+-		spin_unlock_bh(&q->lock);
++		desc = &q->desc[index];
++		val = FIELD_PREP(QDMA_DESC_LEN_MASK, len);
++		WRITE_ONCE(desc->ctrl, cpu_to_le32(val));
++		WRITE_ONCE(desc->addr, cpu_to_le32(addr));
++		val = FIELD_PREP(QDMA_DESC_NEXT_ID_MASK, next_index);
++		WRITE_ONCE(desc->data, cpu_to_le32(val));
++		WRITE_ONCE(desc->msg0, cpu_to_le32(msg0));
++		WRITE_ONCE(desc->msg1, cpu_to_le32(msg1));
++		WRITE_ONCE(desc->msg2, cpu_to_le32(0xffff));
++
++		q->queued++;
++		nxmit++;
+ 	}
+ 
++	if (nxmit && (flags & XDP_XMIT_FLUSH))
++		airoha_qdma_wr(qdma, REG_TX_CPU_IDX(qid),
++			       FIELD_PREP(TX_RING_CPU_IDX_MASK, next_index));
++
++	spin_unlock_bh(&q->lock);
+ 	rcu_read_unlock();
+ 	return nxmit;
+ }
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.h b/drivers/net/ethernet/airoha/airoha_eth.h
+index cda70bc..e97e09d 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -1023,6 +1023,8 @@ void airoha_ppe_hqos_clear(struct airoha_ppe *ppe);
+ void airoha_ppe_hqos_dump(struct airoha_ppe *ppe, struct seq_file *m);
+ u32 airoha_qdma_encode_rx_delay_int(u16 usecs, u16 max_frames);
+ u32 airoha_qdma_encode_tx_delay_int(u16 usecs, u16 max_frames, u16 *thr_out);
++u16 airoha_dev_select_tx_ring(bool is_dsa, int dsa_port, int port_id, int nbq,
++			      unsigned int cpu, u16 real_num_tx_queues);
+ u32 airoha_xdp_max_mtu(void);
+ 
+ #endif /* AIROHA_ETH_H */
+diff --git a/drivers/net/ethernet/airoha/airoha_hwaccel_kunit.c b/drivers/net/ethernet/airoha/airoha_hwaccel_kunit.c
+index 6d002e3..0e9d561 100644
+--- a/drivers/net/ethernet/airoha/airoha_hwaccel_kunit.c
++++ b/drivers/net/ethernet/airoha/airoha_hwaccel_kunit.c
+@@ -242,6 +242,28 @@ static void airoha_hwaccel_test_tx_delay_int_encoding(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, thr, (u16)255);
+ }
+ 
++static void airoha_hwaccel_test_tx_ring_sharding(struct kunit *test)
++{
++	unsigned int cpu;
++	u16 r_lan1, r_lan5, r_lan2, r_lan3, r_lan4, r_pon;
++
++	for (cpu = 0; cpu < 4; cpu++) {
++		r_lan4 = airoha_dev_select_tx_ring(true, 4, 1, 0, cpu, 64);
++		r_lan2 = airoha_dev_select_tx_ring(true, 2, 1, 0, cpu, 64);
++		r_lan3 = airoha_dev_select_tx_ring(true, 3, 1, 0, cpu, 64);
++		r_lan1 = airoha_dev_select_tx_ring(false, -1, 4, 0, cpu, 64);
++		r_lan5 = airoha_dev_select_tx_ring(false, -1, 4, 1, cpu, 64);
++		r_pon = airoha_dev_select_tx_ring(false, -1, 2, 0, cpu, 64);
++
++		KUNIT_EXPECT_EQ(test, r_lan4, (u16)(0 + cpu));
++		KUNIT_EXPECT_EQ(test, r_lan1, (u16)(8 + cpu));
++		KUNIT_EXPECT_EQ(test, r_lan5, (u16)(12 + cpu));
++		KUNIT_EXPECT_EQ(test, r_lan2, (u16)(16 + cpu));
++		KUNIT_EXPECT_EQ(test, r_lan3, (u16)(24 + cpu));
++		KUNIT_EXPECT_EQ(test, r_pon, (u16)(16 + cpu));
++	}
++}
++
+ static void airoha_hwaccel_test_xdp_geometry(struct kunit *test)
+ {
+ 	u32 max_mtu = airoha_xdp_max_mtu();
+@@ -263,6 +285,7 @@ static struct kunit_case airoha_hwaccel_test_cases[] = {
+ 	KUNIT_CASE(airoha_hwaccel_test_hqos_parse_and_apply),
+ 	KUNIT_CASE(airoha_hwaccel_test_rx_delay_int_encoding),
+ 	KUNIT_CASE(airoha_hwaccel_test_tx_delay_int_encoding),
++	KUNIT_CASE(airoha_hwaccel_test_tx_ring_sharding),
+ 	KUNIT_CASE(airoha_hwaccel_test_xdp_geometry),
+ 	{}
+ };
