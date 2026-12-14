@@ -35,6 +35,13 @@
 			reg = <0x0 0x84000000 0x0 0xa00000>;
 		};
 
+		ramoops: ramoops@86ff0000 {
+			compatible = "ramoops";
+			reg = <0x0 0x86ff0000 0x0 0x10000>;
+			record-size = <0x8000>;
+			console-size = <0x8000>;
+		};
+
 		qdma0_buf: qdma0-buf@87000000 {
 			no-map;
 			reg = <0x0 0x87000000 0x0 0x2000000>;
