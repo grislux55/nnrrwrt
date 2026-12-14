@@ -1,0 +1,18 @@
+config airoha_accel 'ppe'
+	option enabled '0'
+	option bind_rate_l2b '10'
+	option bind_rate_l3 '4'
+
+config offload 'selective'
+	option enabled '0'
+	option bypass_mark '0x100'
+
+config qos 'hwqos'
+	option enabled '0'
+	option wan_ifname ''
+	option wan_uplink_kbps '0'
+	option lan_downlink_kbps '0'
+	option sched_mode 'ets'
+	option adaptive_rx '1'
+	option rx_usecs '0'
+	option rx_frames '1'

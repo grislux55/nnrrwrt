@@ -1,0 +1,480 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+
+# shellcheck disable=SC2034
+START=18
+# shellcheck disable=SC2034
+USE_PROCD=1
+
+PPE_BIND_RATE_PATH="/sys/kernel/debug/ppe/bind_rate"
+PPE_HQOS_CLIENTS_PATH="/sys/kernel/debug/ppe/hqos_clients"
+DEFAULT_UPSTREAM_RATE="30"
+SELECTIVE_NFT_DIR="/usr/share/nftables.d/chain-pre/forward_offload"
+SELECTIVE_NFT_FILE="$SELECTIVE_NFT_DIR/10-airoha-selective-offload.nft"
+HWQOS_STATE_FILE="/var/run/airoha_accel.hwqos_ifaces"
+HQOS_MAX_CLIENTS=8
+HQOS_MAX_RATE_KBPS=2000000
+
+is_valid_rate() {
+	case "$1" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	[ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+
+is_valid_uint_range() {
+	case "$1" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	[ "$1" -ge "$2" ] && [ "$1" -le "$3" ]
+}
+
+is_valid_mac() {
+	case "$1" in
+		[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F])
+			return 0 ;;
+	esac
+	return 1
+}
+
+list_airoha_netdevs() {
+	local netdev drv
+	for netdev in /sys/class/net/*; do
+		[ -L "$netdev/device/driver" ] || continue
+		drv="$(readlink "$netdev/device/driver" 2>/dev/null || true)"
+		case "$drv" in
+			*/airoha_eth|*/airoha-eth)
+				printf '%s\n' "${netdev##*/}"
+				;;
+		esac
+	done
+}
+
+sqm_is_active() {
+	[ -r /etc/config/sqm ] || return 1
+	command -v uci >/dev/null 2>&1 || return 1
+	uci -q show sqm 2>/dev/null | grep -q "\.enabled='1'"
+}
+
+seed_qdma_irq_affinity() {
+	[ -d /sys/devices/system/cpu/cpu3 ] || return 0
+	[ -r /proc/interrupts ] || return 0
+
+	qdma_irqs="$(awk '
+		$NF ~ /^airoha_eth\.[0-7]$/ {
+			irq = $1
+			sub(/:$/, "", irq)
+			print irq ":" $NF
+		}
+	' /proc/interrupts)"
+	[ -n "$qdma_irqs" ] || return 0
+
+	for entry in $qdma_irqs; do
+		irq="${entry%%:*}"
+		eff_path="/proc/irq/$irq/effective_affinity_list"
+		[ -r "$eff_path" ] || return 0
+		[ "$(cat "$eff_path" 2>/dev/null)" = "0" ] || return 0
+	done
+
+	for entry in $qdma_irqs; do
+		irq="${entry%%:*}"
+		name="${entry#*:}"
+		case "$name" in
+			airoha_eth.0|airoha_eth.6) target_cpu=0 ;;
+			airoha_eth.1|airoha_eth.7) target_cpu=1 ;;
+			airoha_eth.2|airoha_eth.4) target_cpu=2 ;;
+			airoha_eth.3|airoha_eth.5) target_cpu=3 ;;
+			*) continue ;;
+		esac
+		[ -w "/proc/irq/$irq/smp_affinity_list" ] || continue
+		printf '%s\n' "$target_cpu" > "/proc/irq/$irq/smp_affinity_list" 2>/dev/null || true
+	done
+
+	pon_irq="$(awk '
+		$NF == "1fb64000.ethernet" {
+			irq = $1
+			sub(/:$/, "", irq)
+			print irq
+			exit
+		}
+	' /proc/interrupts)"
+	if [ -n "$pon_irq" ] && [ -w "/proc/irq/$pon_irq/smp_affinity_list" ] && [ "$(cat "/proc/irq/$pon_irq/effective_affinity_list" 2>/dev/null)" = "0" ]; then
+		printf '1\n' > "/proc/irq/$pon_irq/smp_affinity_list" 2>/dev/null || true
+	fi
+}
+
+seed_periph_irq_affinity() {
+	local xhci_irqs crypto_irq irq idx target_cpu
+	[ -d /sys/devices/system/cpu/cpu3 ] || return 0
+	[ -r /proc/interrupts ] || return 0
+
+	# Move xHCI host controller IRQs off CPU0 (alternate CPU2 / CPU3)
+	xhci_irqs="$(awk '
+		$NF ~ /^xhci-hcd:/ {
+			irq = $1
+			sub(/:$/, "", irq)
+			print irq
+		}
+	' /proc/interrupts)"
+	idx=0
+	for irq in $xhci_irqs; do
+		[ -w "/proc/irq/$irq/smp_affinity_list" ] || continue
+		[ "$(cat "/proc/irq/$irq/effective_affinity_list" 2>/dev/null)" = "0" ] || continue
+		if [ $((idx % 2)) -eq 0 ]; then
+			target_cpu=2
+		else
+			target_cpu=3
+		fi
+		printf '%s\n' "$target_cpu" > "/proc/irq/$irq/smp_affinity_list" 2>/dev/null || true
+		idx=$((idx + 1))
+	done
+
+	# Move EIP-93 hardware crypto engine IRQ off CPU0 to CPU3
+	crypto_irq="$(awk '
+		$NF == "1fb70000.crypto" {
+			irq = $1
+			sub(/:$/, "", irq)
+			print irq
+			exit
+		}
+	' /proc/interrupts)"
+	if [ -n "$crypto_irq" ] && [ -w "/proc/irq/$crypto_irq/smp_affinity_list" ] && [ "$(cat "/proc/irq/$crypto_irq/effective_affinity_list" 2>/dev/null)" = "0" ]; then
+		printf '3\n' > "/proc/irq/$crypto_irq/smp_affinity_list" 2>/dev/null || true
+	fi
+}
+
+apply_ppe_bind_rate() {
+	[ -w "$PPE_BIND_RATE_PATH" ] || return 0
+
+	config_load airoha_accel
+	ppe_enabled=0
+	ppe_l2b=10
+	ppe_l3=4
+	config_get_bool ppe_enabled ppe enabled 0
+	config_get ppe_l2b ppe bind_rate_l2b 10
+	config_get ppe_l3 ppe bind_rate_l3 4
+
+	if [ "$ppe_enabled" -eq 1 ]; then
+		is_valid_rate "$ppe_l2b" || ppe_l2b=10
+		is_valid_rate "$ppe_l3" || ppe_l3=4
+		printf '%s %s\n' "$ppe_l2b" "$ppe_l3" > "$PPE_BIND_RATE_PATH"
+	else
+		printf '%s %s\n' "$DEFAULT_UPSTREAM_RATE" "$DEFAULT_UPSTREAM_RATE" > "$PPE_BIND_RATE_PATH"
+	fi
+}
+
+is_valid_ifname() {
+	case "$1" in
+		''|*[!A-Za-z0-9._+-]*) return 1 ;;
+	esac
+	return 0
+}
+
+is_valid_mark() {
+	case "$1" in
+		0x[0-9a-fA-F]*|0X[0-9a-fA-F]*)
+			[ "${#1}" -ge 3 ] && [ "${#1}" -le 10 ] || return 1
+			case "${1#??}" in
+				*[!0-9a-fA-F]*) return 1 ;;
+			esac
+			return 0
+			;;
+		''|*[!0-9]*) return 1 ;;
+	esac
+	return 0
+}
+
+is_valid_port() {
+	case "$1" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	[ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+
+apply_selective_offload() {
+	local sel_enabled=0 bypass_mark="" tmpfile changed=0
+	local ifaces="" ports="" iface port
+
+	config_load airoha_accel
+	config_get_bool sel_enabled selective enabled 0
+	config_get bypass_mark selective bypass_mark "0x100"
+	config_get ifaces selective exclude_ifname
+	config_get ports selective exclude_udp_port
+
+	if [ "$sel_enabled" -ne 1 ]; then
+		if [ -f "$SELECTIVE_NFT_FILE" ]; then
+			rm -f "$SELECTIVE_NFT_FILE"
+			changed=1
+		fi
+	else
+		mkdir -p "$SELECTIVE_NFT_DIR"
+		tmpfile="$(mktemp /tmp/airoha-selective-offload.XXXXXX)"
+		{
+			printf '# Managed by airoha_accel selective offload\n'
+			if [ -n "$bypass_mark" ] && is_valid_mark "$bypass_mark"; then
+				printf 'meta mark & %s != 0 return\n' "$bypass_mark"
+			fi
+			for iface in $ifaces; do
+				is_valid_ifname "$iface" || continue
+				printf 'iifname "%s" return\n' "$iface"
+				printf 'oifname "%s" return\n' "$iface"
+			done
+			for port in $ports; do
+				is_valid_port "$port" || continue
+				printf 'udp dport %s return\n' "$port"
+				printf 'udp sport %s return\n' "$port"
+			done
+		} > "$tmpfile"
+
+		if [ ! -f "$SELECTIVE_NFT_FILE" ] || ! cmp -s "$tmpfile" "$SELECTIVE_NFT_FILE"; then
+			mv "$tmpfile" "$SELECTIVE_NFT_FILE"
+			changed=1
+		else
+			rm -f "$tmpfile"
+		fi
+	fi
+
+	if [ "$changed" -eq 1 ] && [ -x /sbin/fw4 ]; then
+		/sbin/fw4 reload >/dev/null 2>&1 || true
+	fi
+}
+
+apply_rx_coalesce() {
+	local adaptive_rx=1 rx_usecs=0 rx_frames=1 dev
+
+	command -v ethtool >/dev/null 2>&1 || return 0
+
+	config_load airoha_accel
+	config_get_bool adaptive_rx hwqos adaptive_rx 1
+	config_get rx_usecs hwqos rx_usecs 0
+	config_get rx_frames hwqos rx_frames 1
+
+	is_valid_uint_range "$rx_usecs" 0 5100 || rx_usecs=0
+	is_valid_uint_range "$rx_frames" 0 255 || rx_frames=1
+
+	for dev in $(list_airoha_netdevs); do
+		if [ "$adaptive_rx" -eq 1 ]; then
+			ethtool -C "$dev" adaptive-rx on >/dev/null 2>&1 || true
+		else
+			ethtool -C "$dev" adaptive-rx off \
+				rx-usecs "$rx_usecs" rx-frames "$rx_frames" >/dev/null 2>&1 || true
+		fi
+	done
+}
+
+clear_hwqos() {
+	local dev
+	[ -r "$HWQOS_STATE_FILE" ] || return 0
+	if command -v tc >/dev/null 2>&1; then
+		while read -r dev; do
+			[ -n "$dev" ] || continue
+			[ -d "/sys/class/net/$dev" ] || continue
+			tc qdisc del dev "$dev" root >/dev/null 2>&1 || true
+		done < "$HWQOS_STATE_FILE"
+	fi
+	rm -f "$HWQOS_STATE_FILE"
+}
+
+apply_ets_qdisc() {
+	local dev="$1" parent="$2" mode="$3"
+
+	# AN7581 QDMA hardware requires WRR bands mapped to lower priorities
+	# and SP bands mapped to the highest priorities in reverse index order.
+	case "$mode" in
+		sp)
+			tc qdisc replace dev "$dev" parent "$parent" ets \
+				bands 8 strict 8 \
+				priomap 7 6 5 4 3 2 1 0 >/dev/null 2>&1 || true
+			;;
+		wrr)
+			tc qdisc replace dev "$dev" parent "$parent" ets \
+				bands 8 strict 0 \
+				quanta 1500 3000 4500 6000 7500 9000 12000 15000 \
+				priomap 0 1 2 3 4 5 6 7 >/dev/null 2>&1 || true
+			;;
+		*)
+			tc qdisc replace dev "$dev" parent "$parent" ets \
+				bands 8 strict 2 \
+				quanta 1500 3000 4500 6000 9000 12000 \
+				priomap 2 3 4 5 6 7 1 0 >/dev/null 2>&1 || true
+			;;
+	esac
+}
+
+setup_hwqos_dev_channel() {
+	local dev="$1" ch="$2" rate_kbps="$3" mode="$4" hex_ch
+
+	hex_ch="$(printf '%x' "$ch")"
+	if tc class replace dev "$dev" parent 1: classid "1:$hex_ch" \
+		htb rate "${rate_kbps}kbit" >/dev/null 2>&1; then
+		apply_ets_qdisc "$dev" "1:$hex_ch" "$mode"
+		return 0
+	fi
+	return 1
+}
+
+apply_hwqos() {
+	local qos_enabled=0 wan_ifname="" wan_kbps=0 lan_kbps=0 sched_mode="ets"
+	local wan_tcont="" managed="" dev ch
+
+	clear_hwqos
+	command -v tc >/dev/null 2>&1 || return 0
+
+	config_load airoha_accel
+	config_get_bool qos_enabled hwqos enabled 0
+	config_get wan_ifname hwqos wan_ifname ""
+	config_get wan_kbps hwqos wan_uplink_kbps 0
+	config_get lan_kbps hwqos lan_downlink_kbps 0
+	config_get sched_mode hwqos sched_mode "ets"
+	config_get wan_tcont hwqos wan_tcont_channel ""
+
+	[ "$qos_enabled" -eq 1 ] || return 0
+
+	if sqm_is_active; then
+		logger -t airoha_accel "hwqos skipped: software SQM is enabled; disable SQM before enabling hardware QoS"
+		return 0
+	fi
+
+	is_valid_uint_range "$wan_kbps" 0 "$HQOS_MAX_RATE_KBPS" || wan_kbps=0
+	is_valid_uint_range "$lan_kbps" 0 "$HQOS_MAX_RATE_KBPS" || lan_kbps=0
+
+	if [ -z "$wan_ifname" ] && command -v uci >/dev/null 2>&1; then
+		wan_ifname="$(uci -q get network.wan.device 2>/dev/null || true)"
+		wan_ifname="${wan_ifname%%.*}"
+	fi
+	if [ -z "$wan_ifname" ] && [ -d /sys/class/net/pon0 ]; then
+		wan_ifname="pon0"
+	fi
+
+	# WAN uplink shaping & ETS priority scheduling
+	if [ "$wan_kbps" -gt 0 ] && [ -n "$wan_ifname" ] && is_valid_ifname "$wan_ifname" && [ -d "/sys/class/net/$wan_ifname" ]; then
+		if tc qdisc replace dev "$wan_ifname" root handle 1: htb offload >/dev/null 2>&1; then
+			managed="$managed $wan_ifname"
+			if [ "$wan_ifname" = "pon0" ]; then
+				# Never override OLT T-CONT allocation: configure active T-CONT only.
+				if is_valid_uint_range "$wan_tcont" 1 31; then
+					setup_hwqos_dev_channel "$wan_ifname" "$wan_tcont" "$wan_kbps" "$sched_mode" || true
+				else
+					setup_hwqos_dev_channel "$wan_ifname" 1 "$wan_kbps" "$sched_mode" || true
+				fi
+			else
+				case "$wan_ifname" in
+					lan1) ch=11 ;;
+					lan5) ch=12 ;;
+					*) ch=1 ;;
+				esac
+				setup_hwqos_dev_channel "$wan_ifname" "$ch" "$wan_kbps" "$sched_mode" || true
+			fi
+		fi
+	fi
+
+	# LAN downlink shaping & ETS across collision-free QDMA0 port channels
+	if [ "$lan_kbps" -gt 0 ]; then
+		if [ -d /sys/class/net/eth0 ] && [ "$wan_ifname" != "eth0" ]; then
+			if tc qdisc replace dev eth0 root handle 1: htb offload >/dev/null 2>&1; then
+				managed="$managed eth0"
+				for ch in 2 3 4; do
+					setup_hwqos_dev_channel eth0 "$ch" "$lan_kbps" "$sched_mode" || true
+				done
+			fi
+		fi
+		if [ -d /sys/class/net/lan1 ] && [ "$wan_ifname" != "lan1" ]; then
+			if tc qdisc replace dev lan1 root handle 1: htb offload >/dev/null 2>&1; then
+				managed="$managed lan1"
+				setup_hwqos_dev_channel lan1 11 "$lan_kbps" "$sched_mode" || true
+			fi
+		fi
+		if [ -d /sys/class/net/lan5 ] && [ "$wan_ifname" != "lan5" ]; then
+			if tc qdisc replace dev lan5 root handle 1: htb offload >/dev/null 2>&1; then
+				managed="$managed lan5"
+				setup_hwqos_dev_channel lan5 12 "$lan_kbps" "$sched_mode" || true
+			fi
+		fi
+	fi
+
+	if [ -n "$managed" ]; then
+		: > "$HWQOS_STATE_FILE"
+		for dev in $managed; do
+			printf '%s\n' "$dev" >> "$HWQOS_STATE_FILE"
+		done
+	fi
+}
+
+collect_hqos_client() {
+	local cfg="$1" enabled=1 mac="" up_kbps=0 down_kbps=0
+
+	[ "$HQOS_COUNT" -lt "$HQOS_MAX_CLIENTS" ] || return 0
+
+	config_get_bool enabled "$cfg" enabled 1
+	[ "$enabled" -eq 1 ] || return 0
+
+	config_get mac "$cfg" mac ""
+	config_get up_kbps "$cfg" up_kbps 0
+	config_get down_kbps "$cfg" down_kbps 0
+
+	is_valid_mac "$mac" || return 0
+	is_valid_uint_range "$up_kbps" 0 "$HQOS_MAX_RATE_KBPS" || return 0
+	is_valid_uint_range "$down_kbps" 0 "$HQOS_MAX_RATE_KBPS" || return 0
+	[ "$up_kbps" -gt 0 ] || [ "$down_kbps" -gt 0 ] || return 0
+
+	printf '%s %s %s\n' "$mac" "$up_kbps" "$down_kbps" >> "$HQOS_TMPFILE"
+	HQOS_COUNT=$((HQOS_COUNT + 1))
+}
+
+apply_hqos_clients() {
+	[ -w "$PPE_HQOS_CLIENTS_PATH" ] || return 0
+
+	if sqm_is_active; then
+		printf 'clear\n' > "$PPE_HQOS_CLIENTS_PATH" 2>/dev/null || true
+		return 0
+	fi
+
+	HQOS_COUNT=0
+	HQOS_TMPFILE="$(mktemp /tmp/airoha-hqos-clients.XXXXXX)"
+	config_load airoha_accel
+	config_foreach collect_hqos_client hqos_client
+
+	if [ "$HQOS_COUNT" -gt 0 ]; then
+		if ! cat "$HQOS_TMPFILE" > "$PPE_HQOS_CLIENTS_PATH" 2>/dev/null; then
+			logger -t airoha_accel "failed applying per-client HQoS table to $PPE_HQOS_CLIENTS_PATH"
+		fi
+	else
+		printf 'clear\n' > "$PPE_HQOS_CLIENTS_PATH" 2>/dev/null || true
+	fi
+	rm -f "$HQOS_TMPFILE"
+}
+
+start_service() {
+	seed_qdma_irq_affinity
+	seed_periph_irq_affinity
+	apply_ppe_bind_rate
+	apply_selective_offload
+	apply_rx_coalesce
+	apply_hwqos
+	apply_hqos_clients
+}
+
+reload_service() {
+	apply_ppe_bind_rate
+	apply_selective_offload
+	apply_rx_coalesce
+	apply_hwqos
+	apply_hqos_clients
+}
+
+stop_service() {
+	clear_hwqos
+	if [ -w "$PPE_HQOS_CLIENTS_PATH" ]; then
+		printf 'clear\n' > "$PPE_HQOS_CLIENTS_PATH" 2>/dev/null || true
+	fi
+	if [ -f "$SELECTIVE_NFT_FILE" ]; then
+		rm -f "$SELECTIVE_NFT_FILE"
+		[ -x /sbin/fw4 ] && /sbin/fw4 reload >/dev/null 2>&1 || true
+	fi
+	[ -w "$PPE_BIND_RATE_PATH" ] || return 0
+	printf '%s %s\n' "$DEFAULT_UPSTREAM_RATE" "$DEFAULT_UPSTREAM_RATE" > "$PPE_BIND_RATE_PATH"
+}
+
+service_triggers() {
+	procd_add_reload_trigger "airoha_accel"
+}

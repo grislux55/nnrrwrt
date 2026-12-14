@@ -1,0 +1,53 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Skip conntrack allocation for LAN SSDP/WSD multicast discovery chatter.
+
+DISTRIB_ID=""
+if [ -r /etc/openwrt_release ]; then
+	# shellcheck disable=SC1091
+	. /etc/openwrt_release
+fi
+[ "$DISTRIB_ID" = "NNRRWrt" ] || exit 0
+[ -f /etc/config/firewall ] || exit 0
+
+dirty=0
+
+if ! uci -q get firewall.nnrrwrt_notrack_ssdp >/dev/null 2>&1; then
+	uci -q set firewall.nnrrwrt_notrack_ssdp='rule'
+	uci -q set firewall.nnrrwrt_notrack_ssdp.name='NNRRWrt-NOTRACK-SSDP'
+	uci -q set firewall.nnrrwrt_notrack_ssdp.family='ipv4'
+	uci -q set firewall.nnrrwrt_notrack_ssdp.src='lan'
+	uci -q set firewall.nnrrwrt_notrack_ssdp.proto='udp'
+	uci -q set firewall.nnrrwrt_notrack_ssdp.dest_ip='239.255.255.250'
+	uci -q set firewall.nnrrwrt_notrack_ssdp.dest_port='1900'
+	uci -q set firewall.nnrrwrt_notrack_ssdp.target='NOTRACK'
+	dirty=1
+fi
+
+if ! uci -q get firewall.nnrrwrt_notrack_wsd4 >/dev/null 2>&1; then
+	uci -q set firewall.nnrrwrt_notrack_wsd4='rule'
+	uci -q set firewall.nnrrwrt_notrack_wsd4.name='NNRRWrt-NOTRACK-WSD-IPv4'
+	uci -q set firewall.nnrrwrt_notrack_wsd4.family='ipv4'
+	uci -q set firewall.nnrrwrt_notrack_wsd4.src='lan'
+	uci -q set firewall.nnrrwrt_notrack_wsd4.proto='udp'
+	uci -q set firewall.nnrrwrt_notrack_wsd4.dest_ip='239.255.255.250'
+	uci -q set firewall.nnrrwrt_notrack_wsd4.dest_port='3702'
+	uci -q set firewall.nnrrwrt_notrack_wsd4.target='NOTRACK'
+	dirty=1
+fi
+
+if ! uci -q get firewall.nnrrwrt_notrack_wsd6 >/dev/null 2>&1; then
+	uci -q set firewall.nnrrwrt_notrack_wsd6='rule'
+	uci -q set firewall.nnrrwrt_notrack_wsd6.name='NNRRWrt-NOTRACK-WSD-IPv6'
+	uci -q set firewall.nnrrwrt_notrack_wsd6.family='ipv6'
+	uci -q set firewall.nnrrwrt_notrack_wsd6.src='lan'
+	uci -q set firewall.nnrrwrt_notrack_wsd6.proto='udp'
+	uci -q set firewall.nnrrwrt_notrack_wsd6.dest_ip='ff02::c'
+	uci -q set firewall.nnrrwrt_notrack_wsd6.dest_port='3702'
+	uci -q set firewall.nnrrwrt_notrack_wsd6.target='NOTRACK'
+	dirty=1
+fi
+
+[ "$dirty" -eq 1 ] && uci -q commit firewall
+exit 0

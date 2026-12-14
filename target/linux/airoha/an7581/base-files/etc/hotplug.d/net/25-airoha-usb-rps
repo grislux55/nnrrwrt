@@ -1,0 +1,45 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Configure RPS/RFS on USB-attached network interfaces (USB NICs, WWAN,
+# RNDIS/NCM/MBIM/QMI) onto CPU2/CPU3 so USB packet processing stays off
+# CPU0 (QDMA0) and CPU1 (PON). Preserves netdev_max_backlog=4096.
+
+[ "$ACTION" = "add" ] || exit 0
+[ -n "${INTERFACE:-}" ] || exit 0
+[ -d /sys/devices/system/cpu/cpu3 ] || exit 0
+
+net_dir="/sys/class/net/$INTERFACE"
+[ -d "$net_dir/queues" ] || exit 0
+
+# Match USB-backed devices only; skip airoha_eth and virtual/bridge devices.
+dev_path="$(readlink -f "$net_dir/device" 2>/dev/null || true)"
+case "$INTERFACE" in
+	usb*|wwan*|rmnet*) ;;
+	*)
+		case "$dev_path" in
+			*/usb*) ;;
+			*) exit 0 ;;
+		esac
+		;;
+esac
+
+rfs_global="$(cat /proc/sys/net/core/rps_sock_flow_entries 2>/dev/null || echo 0)"
+qidx=0
+for qdir in "$net_dir"/queues/rx-*; do
+	[ -d "$qdir" ] || continue
+	if [ -w "$qdir/rps_cpus" ]; then
+		# Pin USB RX queues to CPU2+CPU3 (0xc) or alternate on multi-queue NICs
+		if [ $((qidx % 2)) -eq 0 ]; then
+			printf 'c\n' > "$qdir/rps_cpus" 2>/dev/null || true
+		else
+			printf '8\n' > "$qdir/rps_cpus" 2>/dev/null || true
+		fi
+	fi
+	if [ -w "$qdir/rps_flow_cnt" ] && [ "${rfs_global:-0}" -ge 4096 ]; then
+		printf '4096\n' > "$qdir/rps_flow_cnt" 2>/dev/null || true
+	fi
+	qidx=$((qidx + 1))
+done
+
+exit 0

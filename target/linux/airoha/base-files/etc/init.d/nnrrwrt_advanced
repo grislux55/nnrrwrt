@@ -1,0 +1,155 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Apply /etc/config/nnrrwrt_advanced.
+#
+# throttle_temp          Temperature in degrees Celsius of the passive trips of
+#                        the CPU thermal zones. Written to trip_point_N_temp at
+#                        start and reload and takes effect at once.
+# tcp_congestion_control TCP congestion control algorithm written to
+#                        /proc/sys/net/ipv4/tcp_congestion_control at start and
+#                        reload.
+#
+
+# shellcheck disable=SC2034
+START=19
+# shellcheck disable=SC2034
+USE_PROCD=1
+
+THERMAL_DIR="/sys/class/thermal"
+TCP_CONG_FILE="/proc/sys/net/ipv4/tcp_congestion_control"
+TCP_CONG_AVAIL_FILE="/proc/sys/net/ipv4/tcp_available_congestion_control"
+TCP_CONG_SYSCTL_FILE="/etc/sysctl.d/99-nnrrwrt-tcp-cong.conf"
+THROTTLE_MIN=60
+THROTTLE_MAX=110
+
+log_warn() {
+	logger -t nnrrwrt_advanced -p daemon.warn "$*"
+}
+
+is_throttle_temp() {
+	case "$1" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	[ "$1" -ge "$THROTTLE_MIN" ] && [ "$1" -le "$THROTTLE_MAX" ]
+}
+
+apply_throttle_temp() {
+	local temp="$1" zone trip file
+
+	if ! is_throttle_temp "$temp"; then
+		log_warn "throttle_temp '$temp' is not a number from $THROTTLE_MIN to $THROTTLE_MAX, trips unchanged"
+		return 0
+	fi
+
+	for zone in "$THERMAL_DIR"/thermal_zone*; do
+		case "$(cat "$zone/type" 2>/dev/null)" in
+			cpu-thermal|cpu-die-thermal) ;;
+			*) continue ;;
+		esac
+
+		for trip in "$zone"/trip_point_*_type; do
+			[ -e "$trip" ] || continue
+			[ "$(cat "$trip" 2>/dev/null)" = "passive" ] || continue
+			file="${trip%_type}_temp"
+			[ -w "$file" ] || continue
+			printf '%s\n' "$((temp * 1000))" > "$file" 2>/dev/null ||
+				log_warn "cannot write $file"
+		done
+	done
+}
+
+is_tcp_cong_name() {
+	case "$1" in
+		''|*[!a-zA-Z0-9_-]*) return 1 ;;
+	esac
+	return 0
+}
+
+tcp_cong_available() {
+	local target="$1" item avail
+
+	[ -r "$TCP_CONG_AVAIL_FILE" ] || return 1
+	avail="$(cat "$TCP_CONG_AVAIL_FILE" 2>/dev/null)" || return 1
+	for item in $avail; do
+		[ "$item" = "$target" ] && return 0
+	done
+	return 1
+}
+
+sync_tcp_cong_sysctl() {
+	local cong="$1"
+	local dir="/etc/sysctl.d"
+	local desired tmp cur=""
+
+	desired="# Managed by /etc/init.d/nnrrwrt_advanced
+net.ipv4.tcp_congestion_control=${cong}"
+
+	if [ -r "$TCP_CONG_SYSCTL_FILE" ]; then
+		cur="$(cat "$TCP_CONG_SYSCTL_FILE" 2>/dev/null || true)"
+		[ "$cur" = "$desired" ] && return 0
+	fi
+
+	mkdir -p "$dir" 2>/dev/null || return 0
+	tmp="$(mktemp "$dir/.99-nnrrwrt-tcp-cong.conf.XXXXXX" 2>/dev/null)" || return 0
+	if printf '%s\n' "$desired" > "$tmp" 2>/dev/null; then
+		chmod 644 "$tmp" 2>/dev/null || true
+		mv "$tmp" "$TCP_CONG_SYSCTL_FILE" 2>/dev/null || {
+			rm -f "$tmp"
+			log_warn "cannot update $TCP_CONG_SYSCTL_FILE"
+		}
+	else
+		rm -f "$tmp"
+		log_warn "cannot write $TCP_CONG_SYSCTL_FILE"
+	fi
+}
+
+apply_tcp_cong() {
+	local cong="$1"
+
+	[ -w "$TCP_CONG_FILE" ] || return 0
+
+	if ! is_tcp_cong_name "$cong"; then
+		log_warn "tcp_congestion_control '$cong' is invalid, congestion control unchanged"
+		return 0
+	fi
+
+	if ! tcp_cong_available "$cong"; then
+		modprobe "tcp_${cong}" 2>/dev/null || true
+	fi
+
+	if ! tcp_cong_available "$cong"; then
+		log_warn "tcp_congestion_control '$cong' is not available, congestion control unchanged"
+		return 0
+	fi
+
+	if printf '%s\n' "$cong" > "$TCP_CONG_FILE" 2>/dev/null; then
+		sync_tcp_cong_sysctl "$cong"
+	else
+		log_warn "cannot write $TCP_CONG_FILE"
+	fi
+}
+
+apply_config() {
+	local throttle_temp tcp_cong
+
+	config_load nnrrwrt_advanced
+	config_get throttle_temp main throttle_temp 95
+	config_get tcp_cong main tcp_congestion_control
+	[ -n "$tcp_cong" ] || config_get tcp_cong main tcp_cong bbr
+
+	apply_throttle_temp "$throttle_temp"
+	apply_tcp_cong "$tcp_cong"
+}
+
+start_service() {
+	apply_config
+}
+
+reload_service() {
+	apply_config
+}
+
+service_triggers() {
+	procd_add_reload_trigger "nnrrwrt_advanced"
+}

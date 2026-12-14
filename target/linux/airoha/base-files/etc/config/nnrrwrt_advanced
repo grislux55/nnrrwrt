@@ -1,0 +1,3 @@
+config nnrrwrt_advanced 'main'
+	option throttle_temp '95'
+	option tcp_congestion_control 'bbr'
