@@ -30,10 +30,17 @@ get_policies() {
 	json_dump
 }
 
+is_uint() {
+	case "$1" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	return 0
+}
+
 write_cpufreq_config() {
 	local value
 	config_get value "$NAME" "$1"
-	[ -z "$value" ] || echo -n "$value" > "$2"
+	[ -n "$value" ] && [ -w "$2" ] && echo -n "$value" > "$2" 2>/dev/null
 }
 
 start_service() {
@@ -41,16 +48,39 @@ start_service() {
 
 	for i in $(ls -d "$CPUFREQ_PATH"/policy[0-9]* 2>"/dev/null" | grep -Eo "[0-9]*$")
 	do
-		[ -z "$(config_get "$NAME" "governor$i")" ] && return
+		gov="$(config_get "$NAME" "governor$i")"
+		[ -z "$gov" ] && continue
 
 		write_cpufreq_config "governor$i" "$CPUFREQ_PATH/policy$i/scaling_governor"
-		write_cpufreq_config "minfreq$i" "$CPUFREQ_PATH/policy$i/scaling_min_freq"
-		write_cpufreq_config "maxfreq$i" "$CPUFREQ_PATH/policy$i/scaling_max_freq"
-		if [ "$(config_get "$NAME" "governor$i")" = "ondemand" ]; then
+		minfreq="$(config_get "$NAME" "minfreq$i")"
+		maxfreq="$(config_get "$NAME" "maxfreq$i")"
+		cur_max="$(cat "$CPUFREQ_PATH/policy$i/scaling_max_freq" 2>/dev/null)"
+		if is_uint "$minfreq" && is_uint "$maxfreq" && [ "$minfreq" -gt "$maxfreq" ]; then
+			if [ "$gov" = "powersave" ]; then
+				maxfreq="$minfreq"
+			else
+				minfreq="$maxfreq"
+			fi
+		fi
+		if is_uint "$minfreq" && is_uint "$cur_max" && [ "$minfreq" -gt "$cur_max" ]; then
+			is_uint "$maxfreq" && echo -n "$maxfreq" > "$CPUFREQ_PATH/policy$i/scaling_max_freq" 2>/dev/null
+			echo -n "$minfreq" > "$CPUFREQ_PATH/policy$i/scaling_min_freq" 2>/dev/null
+		else
+			is_uint "$minfreq" && echo -n "$minfreq" > "$CPUFREQ_PATH/policy$i/scaling_min_freq" 2>/dev/null
+			is_uint "$maxfreq" && echo -n "$maxfreq" > "$CPUFREQ_PATH/policy$i/scaling_max_freq" 2>/dev/null
+		fi
+		if [ "$gov" = "userspace" ] && is_uint "$maxfreq" && [ -w "$CPUFREQ_PATH/policy$i/scaling_setspeed" ]; then
+			echo -n "$maxfreq" > "$CPUFREQ_PATH/policy$i/scaling_setspeed" 2>/dev/null
+		fi
+		if [ "$gov" = "ondemand" ]; then
 			write_cpufreq_config "sdfactor$i" "$CPUFREQ_PATH/ondemand/sampling_down_factor"
 			write_cpufreq_config "upthreshold$i" "$CPUFREQ_PATH/ondemand/up_threshold"
 		fi
 	done
+}
+
+reload_service() {
+	start_service
 }
 
 service_triggers() {

@@ -150,7 +150,7 @@ define Kernel/Make
 	{ \
 		stamp=$(LINUX_DIR)/.kbuild_$(1); \
 		key="$$$$(printf '%s' '$(subst ','\'',$(KERNEL_MAKE) $(2))' | $(MKHASH) md5)"; \
-		[ "$$$$(cat $$$$stamp 2>/dev/null)" = "$$$$key" ] && [ -z "$$$$(find $(LINUX_DIR) $(TOOLCHAIN_DIR)/bin \
+		[ "$$$$(cat $$$$stamp 2>/dev/null)" = "$$$$key" ] && [ -z "$$$$(find -H $(LINUX_DIR) $(TOOLCHAIN_DIR)/bin \
 			$(KERNEL_MAKE_DEPENDS_$(1)) \
 			\( -path '$(LINUX_DIR)/.*' ! -path '$(LINUX_DIR)/.config' \) -prune -o \
 			! -type d -newer $$$$stamp -print -quit)" ] || { \
@@ -193,6 +193,10 @@ endef
 
 define Kernel/CompileImage/Default
 	rm -f $(TARGET_DIR)/init
+	[ ! -f $(LINUX_DIR)/.config.set ] || grep -qx 'CONFIG_INITRAMFS_SOURCE=""' $(LINUX_DIR)/.config || { \
+		cp $(LINUX_DIR)/.config.set $(LINUX_DIR)/.config; \
+		rm -f $(LINUX_DIR)/.kbuild_image; \
+	}
 	+$(call Kernel/Make,image,$(KERNEL_MAKEOPTS_IMAGE) $(if $(KERNELNAME),$(KERNELNAME),all))
 	$(call Kernel/CopyImage)
 endef
@@ -200,7 +204,7 @@ endef
 define Kernel/PrepareConfigPerRootfs
 	{ \
 		[ ! -d "$(1)" ] || rm -rf $(1); \
-		mkdir $(1) && $(CP) -T $(LINUX_DIR) $(1); \
+		mkdir $(1) && $(CP) -T $(LINUX_DIR)/. $(1); \
 		touch $(1)/.config; \
 	}
 endef

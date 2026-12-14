@@ -204,10 +204,11 @@ define KernelPackage/libphy
   TITLE:=PHY library
   KCONFIG:=CONFIG_PHYLIB \
 	   CONFIG_PHYLIB_LEDS=y \
-	   CONFIG_MDIO_BUS
+	   CONFIG_MDIO_BUS@lt7.0
   FILES:=$(LINUX_DIR)/drivers/net/phy/libphy.ko \
-    $(LINUX_DIR)/drivers/net/phy/mdio-bus.ko
-  AUTOLOAD:=$(call AutoLoad,15,libphy mdio-bus,1)
+    $(LINUX_DIR)/drivers/net/phy/mdio-bus.ko@lt7.0 \
+    $(LINUX_DIR)/drivers/net/phy/mdio_bus.ko@ge7.0
+  AUTOLOAD:=$(call AutoLoad,15,libphy mdio-bus@lt7.0 mdio_bus@ge7.0,1)
 endef
 
 define KernelPackage/libphy/description
@@ -664,8 +665,9 @@ define KernelPackage/phy-airoha-en8811h
   DEPENDS:=+airoha-en8811h-firmware +kmod-libphy
   KCONFIG:=CONFIG_AIR_EN8811H_PHY
   FILES:= \
+   $(LINUX_DIR)/drivers/net/phy/air_phy_lib.ko@ge7.0 \
    $(LINUX_DIR)/drivers/net/phy/air_en8811h.ko
-  AUTOLOAD:=$(call AutoLoad,18,air_en8811h,1)
+  AUTOLOAD:=$(call AutoLoad,18,air_phy_lib@ge7.0 air_en8811h,1)
 endef
 
 define KernelPackage/phy-airoha-en8811h/description

@@ -347,11 +347,14 @@ define KernelPackage/crypto-ghash
   TITLE:=GHASH digest CryptoAPI module
   DEPENDS:=+kmod-crypto-gf128 +kmod-crypto-hash
   KCONFIG:= \
-	CONFIG_CRYPTO_GHASH \
-	CONFIG_CRYPTO_GHASH_ARM_CE \
-	CONFIG_CRYPTO_GHASH_ARM64_CE
-  FILES:=$(LINUX_DIR)/crypto/ghash-generic.ko
-  AUTOLOAD:=$(call AutoLoad,09,ghash-generic)
+	CONFIG_CRYPTO_GHASH@lt7.0 \
+	CONFIG_CRYPTO_GHASH_ARM_CE@lt7.0 \
+	CONFIG_CRYPTO_GHASH_ARM64_CE@lt7.0 \
+	CONFIG_CRYPTO_LIB_GF128HASH@ge7.0
+  FILES:= \
+	$(LINUX_DIR)/crypto/ghash-generic.ko@lt7.0 \
+	$(LINUX_DIR)/lib/crypto/libgf128hash.ko@ge7.0
+  AUTOLOAD:=$(call AutoLoad,09,ghash-generic@lt7.0 libgf128hash@ge7.0)
   $(call AddDepends/crypto)
 endef
 
@@ -826,8 +829,11 @@ define KernelPackage/crypto-sha3
   TITLE:=SHA3 digest CryptoAPI module
   DEPENDS:=+kmod-crypto-hash
   KCONFIG:= CONFIG_CRYPTO_SHA3
-  FILES:=$(LINUX_DIR)/crypto/sha3_generic.ko
-  AUTOLOAD:=$(call AutoLoad,09,sha3_generic)
+  FILES:= \
+	$(LINUX_DIR)/crypto/sha3_generic.ko@lt7.0 \
+	$(LINUX_DIR)/crypto/sha3.ko@ge7.0 \
+	$(LINUX_DIR)/lib/crypto/libsha3.ko@ge7.0
+  AUTOLOAD:=$(call AutoLoad,09,sha3_generic@lt7.0 sha3@ge7.0)
   $(call AddDepends/crypto)
 endef
 

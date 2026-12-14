@@ -254,6 +254,13 @@ BUILD_DIR_HOST:=$(if $(IS_PACKAGE_BUILD),$(BUILD_DIR_BASE)/hostpkg,$(BUILD_DIR_B
 STAGING_DIR_HOST:=$(abspath $(STAGING_DIR)/../host)
 STAGING_DIR_HOSTPKG:=$(abspath $(STAGING_DIR)/../hostpkg)
 
+ifneq ($(OPENWRT_PATH_SANITIZED),1)
+  _SANITIZED_PATH:=$(shell sh $(TOPDIR)/scripts/sanitize-path.sh)
+  export PATH:=$(_SANITIZED_PATH)
+  export ORIG_PATH:=$(_SANITIZED_PATH)
+  export OPENWRT_PATH_SANITIZED:=1
+endif
+
 TARGET_PATH:=$(subst $(space),:,$(filter-out .,$(filter-out ./,$(subst :,$(space),$(PATH)))))
 TARGET_INIT_PATH:=$(call qstrip,$(CONFIG_TARGET_INIT_PATH))
 TARGET_INIT_PATH:=$(if $(TARGET_INIT_PATH),$(TARGET_INIT_PATH),/usr/sbin:/sbin:/usr/bin:/bin)
@@ -417,9 +424,16 @@ ifneq ($(CONFIG_CCACHE),)
   TARGET_CXX:= ccache $(TARGET_CXX)
   HOSTCC:= ccache $(HOSTCC)
   HOSTCXX:= ccache $(HOSTCXX)
-  export CCACHE_NOCOMPRESS:=true
+  ifneq ($(filter 1 true,$(CCACHE_COMPRESS)),)
+    export CCACHE_COMPRESS
+  else
+    export CCACHE_NOCOMPRESS?=true
+  endif
   export CCACHE_BASEDIR:=$(TOPDIR)
   export CCACHE_DIR:=$(if $(call qstrip,$(CONFIG_CCACHE_DIR)),$(call qstrip,$(CONFIG_CCACHE_DIR)),$(TOPDIR)/.ccache)
+  export CCACHE_COMPILERCHECK?=content
+  export CCACHE_SLOPPINESS?=time_macros,locale
+  export CCACHE_MAXSIZE?=2G
 endif
 
 TARGET_CONFIGURE_OPTS = \

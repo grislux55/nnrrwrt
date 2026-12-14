@@ -6,19 +6,26 @@ uci_write_config() {
 	[ -n "$4" ] && uci -q set "cpufreq.cpufreq.maxfreq$1"="$4"
 	[ -n "$5" ] && uci -q set "cpufreq.cpufreq.sdfactor$1"="$5"
 	[ -n "$6" ] && uci -q set "cpufreq.cpufreq.upthreshold$1"="$6"
+	uci -q set cpufreq.global=settings
+	uci -q set cpufreq.global.set='1'
 	uci -q commit cpufreq
 }
 
-[ "$(uci -q get cpufreq.global.set)" -eq "1" ] && exit 0
+[ "$(uci -q get cpufreq.global.set || echo 0)" = "1" ] && exit 0
+[ -d '/sys/devices/system/cpu/cpufreq/policy0' ] || exit 0
 
 CPU_FREQS="$(cat '/sys/devices/system/cpu/cpufreq/policy0/scaling_available_frequencies')"
-CPU_MIN_FREQ="$(cat '/sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq')"
-CPU_MAX_FREQ="$(cat '/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq')"
+CPU_MIN_FREQ="$(cat '/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_min_freq' 2>/dev/null || cat '/sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq' 2>/dev/null)"
+CPU_MAX_FREQ="$(cat '/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq' 2>/dev/null || cat '/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq' 2>/dev/null)"
 CPU_POLICYS="$(find '/sys/devices/system/cpu/cpufreq/policy'* -maxdepth 0 | grep -Eo '[0-9]+')"
 SOC="$(strings '/proc/device-tree/compatible' | tail -n1)"
 
 source "/etc/openwrt_release"
 case "$DISTRIB_TARGET" in
+	"airoha/an7581"|\
+	"airoha/an7583")
+		uci_write_config 0 schedutil "$CPU_MIN_FREQ" "$CPU_MAX_FREQ"
+		;;
 	"bcm27xx/bcm2710")
 		uci_write_config 0 ondemand 600000 "$CPU_MAX_FREQ" 10 50
 		;;
