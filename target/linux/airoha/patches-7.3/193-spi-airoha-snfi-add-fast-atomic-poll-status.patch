@@ -1,0 +1,72 @@
+From: NNRRWrt <dev@nnrrwrt.local>
+Subject: [PATCH] spi: airoha-snfi: add fast atomic poll_status for SPI-NAND waits
+
+Implement spi_controller_mem_ops.poll_status in spi-airoha-snfi with an
+initial atomic spin window (up to 150 us for short read polls) before
+falling back to usleep_range(), avoiding per-page timer slack in
+spinand_wait() while keeping the stock 50 MHz SPI bus clock and timing
+margin across all SPI-NAND flash vendors.
+
+---
+diff --git a/drivers/spi/spi-airoha-snfi.c b/drivers/spi/spi-airoha-snfi.c
+--- a/drivers/spi/spi-airoha-snfi.c
++++ b/drivers/spi/spi-airoha-snfi.c
+@@ -1029,9 +1029,58 @@
+ 	return airoha_snand_set_cs(as_ctrl, SPI_CHIP_SEL_HIGH);
+ }
+ 
++static int airoha_snand_poll_status(struct spi_mem *mem,
++				    const struct spi_mem_op *op,
++				    u16 mask, u16 match,
++				    unsigned long initial_delay_us,
++				    unsigned long polling_delay_us,
++				    unsigned long timeout_ms)
++{
++	const u8 *bytes = op->data.buf.in;
++	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms) + 1;
++	unsigned long spin_budget = polling_delay_us <= 10 ? 150 : 0;
++	u16 status;
++	int err;
++
++	if (initial_delay_us) {
++		if (initial_delay_us <= 20)
++			udelay(initial_delay_us);
++		else
++			usleep_range((initial_delay_us >> 2) + 1,
++				     initial_delay_us);
++	}
++
++	while (true) {
++		err = airoha_snand_exec_op(mem, op);
++		if (err)
++			return err;
++
++		status = op->data.nbytes > 1 ?
++			 (((u16)bytes[0] << 8) | bytes[1]) : bytes[0];
++		if ((status & mask) == match)
++			return 0;
++
++		if (time_after(jiffies, deadline))
++			return -ETIMEDOUT;
++
++		if (spin_budget) {
++			unsigned long step = max_t(unsigned long,
++						   polling_delay_us, 1);
++
++			udelay(step);
++			spin_budget = spin_budget > step ?
++				      spin_budget - step : 0;
++		} else if (polling_delay_us) {
++			usleep_range((polling_delay_us >> 2) + 1,
++				     polling_delay_us);
++		}
++	}
++}
++
+ static const struct spi_controller_mem_ops airoha_snand_mem_ops = {
+ 	.supports_op = airoha_snand_supports_op,
+ 	.exec_op = airoha_snand_exec_op,
++	.poll_status = airoha_snand_poll_status,
+ 	.dirmap_create = airoha_snand_dirmap_create,
+ 	.dirmap_read = airoha_snand_dirmap_read,
+ 	.dirmap_write = airoha_snand_dirmap_write,

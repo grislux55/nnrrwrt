@@ -1,0 +1,73 @@
+From: NNRRWrt <dev@nnrrwrt.local>
+Subject: [PATCH] net: airoha: optimize RX hot path (narrow DMA sync, prefetch, RCU guard) and widen RX DIM profiles
+
+In airoha_qdma_rx_process():
+- Read QDMA_DESC_LEN before dma_sync_single_for_cpu() and invalidate
+  only len bytes instead of the full 2 KiB RX buffer, cutting cache
+  invalidation overhead on small packets (such as 66-byte TCP ACKs).
+- Prefetch e->buf immediately after DMA sync to hide DRAM latency ahead
+  of eth_type_trans().
+- Guard rcu_read_lock()/rcu_read_unlock() with
+  unlikely(rcu_access_pointer(dev->xdp_prog)) so CONFIG_PREEMPT kernels
+  skip per-packet RCU nesting updates when no XDP program is attached.
+- Replace runtime modulo (q->tail + 1) % q->ndesc with wrap-around
+  compare to avoid ARM64 udiv/msub on every received packet.
+- Widen non-idle RX DIM delay steps from 20..80 us to 40..160 us while
+  keeping profile 0 at (0 us, 1 pkt) so high-PPS 66-byte TCP ACK streams
+  during heavy TX coalesce multiple ACKs per RX interrupt.
+---
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -1080,18 +1080,19 @@
+ 		dma_rmb();
+ 		WRITE_ONCE(desc->ctrl, 0);
+ 
+-		q->tail = (q->tail + 1) % q->ndesc;
++		if (++q->tail == q->ndesc)
++			q->tail = 0;
+ 		q->queued--;
+ 
+-		dma_sync_single_for_cpu(eth->dev, e->dma_addr, e->dma_len,
+-					dir);
+-
+ 		page = virt_to_head_page(e->buf);
+ 		len = FIELD_GET(QDMA_DESC_LEN_MASK, desc_ctrl);
+ 		data_len = q->skb ? (q->buf_size - q->rx_headroom) : e->dma_len;
+-		if (!len || data_len < len)
++		if (unlikely(!len || data_len < len))
+ 			goto free_frag;
+ 
++		dma_sync_single_for_cpu(eth->dev, e->dma_addr, len, dir);
++		prefetch(e->buf);
++
+ 		dev = airoha_qdma_get_gdm_dev(eth, desc);
+ 		if (IS_ERR(dev))
+ 			goto free_frag;
+@@ -1142,7 +1143,8 @@
+ 		}
+ 
+ 		buf_start = e->buf - q->rx_headroom;
+-		if (!q->skb && !FIELD_GET(QDMA_DESC_MORE_MASK, desc_ctrl)) {
++		if (!q->skb && !FIELD_GET(QDMA_DESC_MORE_MASK, desc_ctrl) &&
++		    unlikely(rcu_access_pointer(dev->xdp_prog))) {
+ 			struct bpf_prog *xdp_prog;
+ 
+ 			rcu_read_lock();
+@@ -1306,11 +1308,11 @@
+ 
+ static const struct dim_cq_moder
+ airoha_rx_dim_profiles[NET_DIM_PARAMS_NUM_PROFILES] = {
+-	{ .usec = 0,  .pkts = 1  },
+-	{ .usec = 20, .pkts = 8  },
+-	{ .usec = 40, .pkts = 16 },
+-	{ .usec = 60, .pkts = 32 },
+-	{ .usec = 80, .pkts = 64 },
++	{ .usec = 0,   .pkts = 1  },
++	{ .usec = 40,  .pkts = 8  },
++	{ .usec = 80,  .pkts = 16 },
++	{ .usec = 120, .pkts = 32 },
++	{ .usec = 160, .pkts = 64 },
+ };
+ 
+ u32 airoha_qdma_encode_rx_delay_int(u16 usecs, u16 max_frames)

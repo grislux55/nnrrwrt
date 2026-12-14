@@ -168,6 +168,8 @@
 };
 
 &i2c0 {
+	clock-frequency = <400000>;
+
 	/* The 0x50 window loads MD32 while the frontend owns runtime window 0x51. */
 	en7572: optical-front-end@50 {
 		compatible = "airoha,en7572";
