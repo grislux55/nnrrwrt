@@ -1,0 +1,71 @@
+From: grislux55 <jebchou.hg@gmail.com>
+Subject: [PATCH] firewall4: add check-flowtable.uc and check_flowtable init action
+
+Compare live inet/bridge flowtable device lists against current fw4
+offload resolution (respecting selective offload and bridge exclusion)
+and reload fw4 only when the active flowtable devices diverge.
+
+--- a/root/etc/init.d/firewall
++++ b/root/etc/init.d/firewall
+@@ -8,6 +8,14 @@ service_triggers() {
+ 	procd_add_reload_data_trigger firewall
+ }
+ 
++extra_command "check_flowtable" "Refresh stale flowtable devices"
++check_flowtable() {
++	[ -f /var/run/fw4.state ] || return 0
++	QUIET=1 ucode /usr/share/firewall4/check-flowtable.uc
++	[ "$?" = 10 ] || return 0
++	fw4 -q reload
++}
++
+ restart() {
+ 	fw4 restart
+ }
+--- /dev/null
++++ b/root/usr/share/firewall4/check-flowtable.uc
+@@ -0,0 +1,44 @@
++// Compare live inet/bridge flowtable devices against current fw4 resolution.
++let fw4 = require('fw4');
++let fs = require('fs');
++
++function changed(family, name, expected) {
++	let p = fs.popen('nft -j list flowtables ' + family, 'r');
++	if (!p)
++		return false;
++
++	let data = p.read('all');
++	if (p.close() != 0)
++		return false;
++
++	let parsed;
++	try {
++		parsed = json(data);
++	} catch (e) {
++		return false;
++	}
++
++	for (let entry in parsed?.nftables) {
++		let ft = entry.flowtable;
++		if (ft?.table != 'fw4' || ft.name != name)
++			continue;
++
++		return join(' ', sort(ft.dev || [])) != join(' ', sort(expected));
++	}
++
++	return length(expected) > 0;
++}
++
++fw4.load(false);
++if (!fw4.default_option('flow_offloading'))
++	exit(0);
++
++let devices = fw4.resolve_offload_devices() || [];
++if (changed('inet', 'ft', devices))
++	exit(10);
++
++let bridge_devices = fw4.resolve_bridge_devices(devices) || [];
++let expected_bridge = (length(bridge_devices) > 0 &&
++	fw4.bridge_flowtable_supported(bridge_devices)) ? bridge_devices : [];
++if (changed('bridge', 'fb', expected_bridge))
++	exit(10);

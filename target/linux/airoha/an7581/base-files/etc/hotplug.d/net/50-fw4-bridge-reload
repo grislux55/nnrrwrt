@@ -1,19 +1,27 @@
 #!/bin/sh
 
-[ "$ACTION" = "add" ] || exit 0
-
-case "${DEVICENAME}" in
-	phy*-ap*|ap-mld*) ;;
+case "$ACTION" in
+	add|remove) ;;
 	*) exit 0 ;;
 esac
 
-nft list flowtable bridge fw4 fb 2>/dev/null | grep -qw "\"${DEVICENAME}\"" && exit 0
+case "${DEVICENAME}" in
+	lo|ifb*|teql*|ip6tnl*|gre*|sit*) exit 0 ;;
+esac
+
+[ -f /var/run/fw4.state ] || exit 0
+[ -f /usr/share/firewall4/check-flowtable.uc ] || exit 0
+
+touch /var/run/fw4-flowtable-check.pending
 
 (
-	exec 9>/var/lock/fw4-bridge-reload.lock
+	exec 9>/var/lock/fw4-flowtable-check.lock
 	flock -n 9 || exit 0
-	sleep 2
-	/etc/init.d/firewall reload >/dev/null 2>&1
+	while [ -f /var/run/fw4-flowtable-check.pending ]; do
+		rm -f /var/run/fw4-flowtable-check.pending
+		sleep 1
+		/etc/init.d/firewall check_flowtable >/dev/null 2>&1
+	done
 ) &
 
 exit 0
