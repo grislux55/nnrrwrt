@@ -1,0 +1,213 @@
+From 969022b7413f00aa375614b85a7900521121e09c Mon Sep 17 00:00:00 2001
+From: grislux55 <jebchou.hg@gmail.com>
+Date: Sun, 13 Dec 2026 22:22:33 +0800
+Subject: [PATCH] net: airoha: expose NPU health debugfs and dual-PPE bind split in summary
+---
+
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.h b/drivers/net/ethernet/airoha/airoha_eth.h
+index 7bedb96761b2..1d8ad67e63fe 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -920,6 +920,9 @@ struct airoha_ppe_flow_summary {
+ 	u32 l2b;
+ 	u32 ipv4;
+ 	u32 ipv6;
++	u32 ppe0_bind;
++	u32 ppe1_bind;
++	u32 dram_bind;
+ 	bool hw_init;
+ };
+ 
+diff --git a/drivers/net/ethernet/airoha/airoha_npu.c b/drivers/net/ethernet/airoha/airoha_npu.c
+index bfb699ac4183..4c0ddc95bdd9 100644
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -4,6 +4,7 @@
+  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
+  */
+ 
++#include <linux/debugfs.h>
+ #include <linux/devcoredump.h>
+ #include <linux/devm-helpers.h>
+ #include <linux/firmware.h>
+@@ -214,10 +215,15 @@ static int __airoha_npu_send_msg(struct airoha_npu *npu, int func_id,
+ 
+ 	spin_unlock_bh(&core->lock);
+ 
+-	if (ret == -ETIMEDOUT)
++	atomic64_inc(&npu->mbox_cmds);
++	if (ret == -ETIMEDOUT) {
++		atomic64_inc(&npu->mbox_timeouts);
+ 		dev_err_ratelimited(npu->dev,
+ 				    "mailbox function %d timed out\n",
+ 				    func_id);
++	} else if (ret) {
++		atomic64_inc(&npu->mbox_errors);
++	}
+ 
+ 	return ret;
+ }
+@@ -354,6 +360,7 @@ static irqreturn_t airoha_npu_wdt_handler(int irq, void *core_instance)
+ 	int c = core - &npu->cores[0];
+ 	u32 val;
+ 
++	atomic64_inc(&npu->wdt_count[c]);
+ 	regmap_set_bits(npu->regmap, REG_WDT_TIMER_CTRL(c), WDT_INTR_MASK);
+ 	if (!regmap_read(npu->regmap, REG_WDT_TIMER_CTRL(c), &val) &&
+ 	    FIELD_GET(WDT_EN_MASK, val))
+@@ -723,6 +730,52 @@ static const struct regmap_config regmap_config = {
+ 	.disable_locking	= true,
+ };
+ 
++#ifdef CONFIG_DEBUG_FS
++static int airoha_npu_debugfs_status_show(struct seq_file *m, void *private)
++{
++	struct airoha_npu *npu = m->private;
++	int i;
++
++	seq_printf(m, "fw_ver=%u.%u\n",
++		   (npu->fw_ver >> 16) & 0xffff, npu->fw_ver & 0xffff);
++	seq_printf(m, "mbox_cmds=%lld mbox_timeouts=%lld mbox_errors=%lld\n",
++		   atomic64_read(&npu->mbox_cmds),
++		   atomic64_read(&npu->mbox_timeouts),
++		   atomic64_read(&npu->mbox_errors));
++	seq_puts(m, "wdt_count=");
++	for (i = 0; i < NPU_NUM_CORES; i++)
++		seq_printf(m, "%s%lld", i ? "," : "",
++			   atomic64_read(&npu->wdt_count[i]));
++	seq_putc(m, '\n');
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(airoha_npu_debugfs_status);
++
++static void airoha_npu_debugfs_remove(void *data)
++{
++	debugfs_remove_recursive(data);
++}
++
++static void airoha_npu_debugfs_init(struct airoha_npu *npu)
++{
++	npu->debugfs_dir = debugfs_create_dir("airoha_npu", NULL);
++	if (IS_ERR_OR_NULL(npu->debugfs_dir)) {
++		npu->debugfs_dir = NULL;
++		return;
++	}
++
++	debugfs_create_file("status", 0444, npu->debugfs_dir, npu,
++			    &airoha_npu_debugfs_status_fops);
++	devm_add_action_or_reset(npu->dev, airoha_npu_debugfs_remove,
++				 npu->debugfs_dir);
++}
++#else
++static inline void airoha_npu_debugfs_init(struct airoha_npu *npu)
++{
++}
++#endif
++
+ static int airoha_npu_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -837,10 +890,13 @@ static int airoha_npu_probe(struct platform_device *pdev)
+ 	msleep(100);
+ 
+ 	if (!airoha_npu_wlan_msg_get(npu, 0, WLAN_FUNC_GET_WAIT_NPU_VERSION,
+-				     &val, sizeof(val), GFP_KERNEL))
++				     &val, sizeof(val), GFP_KERNEL)) {
++		npu->fw_ver = val;
+ 		dev_info(dev, "NPU fw version: %0d.%d\n",
+ 			 (val >> 16) & 0xffff, val & 0xffff);
++	}
+ 
++	airoha_npu_debugfs_init(npu);
+ 	platform_set_drvdata(pdev, npu);
+ 
+ 	return 0;
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/airoha/airoha_ppe.c
+index b0c6a223798a..b77b23152295 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -1367,10 +1367,21 @@ void airoha_ppe_get_flow_summary(struct airoha_ppe *ppe,
+ 				has_sub = true;
+ 				sum->total++;
+ 				sum->l2b++;
+-				if (READ_ONCE(sub->hash) != 0xffff)
+-					sum->bind++;
+-				else
+-					sum->unbind++;
++				{
++					u16 sub_hash = READ_ONCE(sub->hash);
++
++					if (sub_hash != 0xffff) {
++						sum->bind++;
++						if (sub_hash < PPE_SRAM_NUM_ENTRIES)
++							sum->ppe0_bind++;
++						else if (sub_hash < airoha_ppe_get_total_sram_num_entries(ppe))
++							sum->ppe1_bind++;
++						else
++							sum->dram_bind++;
++					} else {
++						sum->unbind++;
++					}
++				}
+ 			}
+ 			spin_unlock_bh(&ppe_lock);
+ 
+@@ -1400,12 +1411,19 @@ void airoha_ppe_get_flow_summary(struct airoha_ppe *ppe,
+ 			sum->unbind++;
+ 		} else {
+ 			state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, ib1);
+-			if (state == AIROHA_FOE_STATE_FIN)
++			if (state == AIROHA_FOE_STATE_FIN) {
+ 				sum->fin++;
+-			else if (state == AIROHA_FOE_STATE_BIND)
++			} else if (state == AIROHA_FOE_STATE_BIND) {
+ 				sum->bind++;
+-			else
++				if (hash < PPE_SRAM_NUM_ENTRIES)
++					sum->ppe0_bind++;
++				else if (hash < airoha_ppe_get_total_sram_num_entries(ppe))
++					sum->ppe1_bind++;
++				else
++					sum->dram_bind++;
++			} else {
+ 				sum->unbind++;
++			}
+ 		}
+ 	}
+ 	rhashtable_walk_stop(&iter);
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+index aee9401a3f4a..d5ba68e15bbd 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+@@ -229,9 +229,10 @@ static int airoha_ppe_debugfs_summary_show(struct seq_file *m, void *private)
+ 
+ 	airoha_ppe_get_flow_summary(ppe, &sum);
+ 	seq_printf(m,
+-		   "total=%u bind=%u unbind=%u fin=%u l2b=%u ipv4=%u ipv6=%u hw_init=%u\n",
++		   "total=%u bind=%u unbind=%u fin=%u l2b=%u ipv4=%u ipv6=%u hw_init=%u ppe0_bind=%u ppe1_bind=%u dram_bind=%u\n",
+ 		   sum.total, sum.bind, sum.unbind, sum.fin,
+-		   sum.l2b, sum.ipv4, sum.ipv6, sum.hw_init);
++		   sum.l2b, sum.ipv4, sum.ipv6, sum.hw_init,
++		   sum.ppe0_bind, sum.ppe1_bind, sum.dram_bind);
+ 
+ 	return 0;
+ }
+diff --git a/include/linux/soc/airoha/airoha_offload.h b/include/linux/soc/airoha/airoha_offload.h
+index 16a988ad7467..f4dd5f0837b0 100644
+--- a/include/linux/soc/airoha/airoha_offload.h
++++ b/include/linux/soc/airoha/airoha_offload.h
+@@ -180,6 +180,13 @@ struct airoha_npu {
+ 
+ 	int irqs[NPU_NUM_IRQ];
+ 
++	u32 fw_ver;
++	atomic64_t wdt_count[NPU_NUM_CORES];
++	atomic64_t mbox_cmds;
++	atomic64_t mbox_timeouts;
++	atomic64_t mbox_errors;
++	struct dentry *debugfs_dir;
++
+ 	struct airoha_foe_stats __iomem *stats;
+ 
+ 	struct {

@@ -1,0 +1,26 @@
+From df24dd5a384f385f9423dab9be3b0bb1df544e35 Mon Sep 17 00:00:00 2001
+From: Christian Marangi <ansuelsmth@gmail.com>
+Date: Fri, 17 Jan 2025 10:09:15 +0100
+Subject: [PATCH] net: airoha: deassert XSI line on hw init
+
+In preparation for phylink support, deassert XSI line as we will naw
+make actual use of them for external PHY/SFP cage support.
+
+Signed-off-by: Christian Marangi <ansuelsmth@gmail.com>
+---
+
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
+index 6ca57875b6d6..7f193d472f6d 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -1623,6 +1623,10 @@ static int airoha_hw_init(struct platform_device *pdev,
+ 	if (err)
+ 		return err;
+ 
++	err = reset_control_bulk_deassert(eth->soc->num_xsi_rsts, eth->xsi_rsts);
++	if (err)
++		return err;
++
+ 	msleep(20);
+ 	err = reset_control_bulk_deassert(ARRAY_SIZE(eth->rsts), eth->rsts);
+ 	if (err)

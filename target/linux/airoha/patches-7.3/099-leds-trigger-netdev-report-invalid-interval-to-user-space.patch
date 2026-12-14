@@ -1,0 +1,29 @@
+From 3d80355b487cc8b1558f63633a45a2291b577291 Mon Sep 17 00:00:00 2001
+From: A. Sverdlin <alexander.sverdlin@siemens.com>
+Date: Sat, 12 Dec 2026 01:32:30 +0800
+Subject: [PATCH] leds: trigger: netdev: Report invalid interval to user space
+---
+
+diff --git a/drivers/leds/trigger/ledtrig-netdev.c b/drivers/leds/trigger/ledtrig-netdev.c
+index 2d6f9e8f9d88..e8cc2077a2c1 100644
+--- a/drivers/leds/trigger/ledtrig-netdev.c
++++ b/drivers/leds/trigger/ledtrig-netdev.c
+@@ -502,12 +502,13 @@ static ssize_t interval_store(struct device *dev,
+ 		return ret;
+ 
+ 	/* impose some basic bounds on the timer interval */
+-	if (value >= 5 && value <= 10000) {
+-		cancel_delayed_work_sync(&trigger_data->work);
++	if (value < 5 || value > 10000)
++		return -EINVAL;
+ 
+-		atomic_set(&trigger_data->interval, msecs_to_jiffies(value));
+-		set_baseline_state(trigger_data);	/* resets timer */
+-	}
++	cancel_delayed_work_sync(&trigger_data->work);
++
++	atomic_set(&trigger_data->interval, msecs_to_jiffies(value));
++	set_baseline_state(trigger_data);	/* resets timer */
+ 
+ 	return size;
+ }

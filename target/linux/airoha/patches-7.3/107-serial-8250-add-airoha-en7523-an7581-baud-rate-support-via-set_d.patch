@@ -1,0 +1,150 @@
+From 07b835b0355bc37d25ac3a9ba24162fba91a77ad Mon Sep 17 00:00:00 2001
+From: grislux55 <jebchou.hg@gmail.com>
+Date: Sat, 12 Dec 2026 01:38:51 +0800
+Subject: [PATCH] serial: 8250: add Airoha EN7523/AN7581 baud-rate support via set_divisor
+
+Use the standard PORT_16550A type and port->set_divisor hook from
+8250_of.c so Airoha custom divisor programming runs under port->lock
+without allocating an out-of-tree UAPI PORT_* number or patching
+8250_port.c / uapi/linux/serial_reg.h.
+---
+
+diff --git a/drivers/tty/serial/8250/8250_en7523.c b/drivers/tty/serial/8250/8250_en7523.c
+new file mode 100644
+index 000000000000..3afcf1a40573
+--- /dev/null
++++ b/drivers/tty/serial/8250/8250_en7523.c
+@@ -0,0 +1,63 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Airoha EN7523/AN7581 UART baud-rate driver.
++ *
++ * Copyright (c) 2022 Genexis Sweden AB
++ * Author: Benjamin Larsson <benjamin.larsson@genexis.eu>
++ */
++#include <linux/export.h>
++#include <linux/serial_8250.h>
++#include <linux/serial_reg.h>
++
++#include "8250.h"
++
++/* Airoha EN75XX UART register offsets (normalized for 32-bit registers) */
++#define AIROHA_UART_BRDL	0
++#define AIROHA_UART_BRDH	1
++#define AIROHA_UART_XINCLKDR	10
++#define AIROHA_UART_XYD		11
++
++#define CLOCK_DIV_TAB_ELEMS	3
++#define XYD_Y			65000
++#define XINDIV_CLOCK		20000000
++#define UART_BRDL_20M		0x01
++#define UART_BRDH_20M		0x00
++
++static const int clock_div_tab[] = { 10, 4, 2 };
++static const int clock_div_reg[] = {  4, 2, 1 };
++
++void en7523_set_divisor(struct uart_port *port, unsigned int baud,
++			unsigned int quot, unsigned int quot_frac)
++{
++	struct uart_8250_port *up = up_to_u8250p(port);
++	unsigned int xyd_x, nom, denom;
++	int i;
++
++	/* Match Airoha 8-byte FIFO trigger threshold */
++	up->fcr = UART_FCR_ENABLE_FIFO | UART_FCR_R_TRIG_01;
++
++	/* Set DLAB to access the baud rate divider registers (BRDH, BRDL) */
++	serial_port_out(port, UART_LCR, up->lcr | UART_LCR_DLAB);
++
++	/* Set BRDIV ([BRDH,BRDL]) to 1 */
++	serial_port_out(port, AIROHA_UART_BRDL, UART_BRDL_20M);
++	serial_port_out(port, AIROHA_UART_BRDH, UART_BRDH_20M);
++
++	/* Calculate XYD_x and XINCLKDR register */
++	for (i = 0; i < CLOCK_DIV_TAB_ELEMS; i++) {
++		denom = (XINDIV_CLOCK / 40) / clock_div_tab[i];
++		nom = (baud * (XYD_Y / 40));
++		xyd_x = ((nom / denom) << 4);
++		if (xyd_x < XYD_Y)
++			break;
++	}
++	if (i >= CLOCK_DIV_TAB_ELEMS)
++		i = CLOCK_DIV_TAB_ELEMS - 1;
++
++	serial_port_out(port, AIROHA_UART_XINCLKDR, clock_div_reg[i]);
++	serial_port_out(port, AIROHA_UART_XYD, (xyd_x << 16) | XYD_Y);
++
++	/* Clear DLAB */
++	serial_port_out(port, UART_LCR, up->lcr);
++}
++EXPORT_SYMBOL_GPL(en7523_set_divisor);
+diff --git a/drivers/tty/serial/8250/8250_of.c b/drivers/tty/serial/8250/8250_of.c
+index b1561c499acd..73801660b5eb 100644
+--- a/drivers/tty/serial/8250/8250_of.c
++++ b/drivers/tty/serial/8250/8250_of.c
+@@ -237,6 +237,13 @@ static int of_platform_serial_setup(struct platform_device *ofdev,
+ 		port->has_sysrq = IS_ENABLED(CONFIG_SERIAL_8250_CONSOLE);
+ 	}
+ 
++	if (IS_REACHABLE(CONFIG_SERIAL_8250_AIROHA) &&
++	    of_device_is_compatible(np, "airoha,en7523-uart")) {
++		port->fifosize = 8;
++		up->tx_loadsz = 1;
++		port->set_divisor = en7523_set_divisor;
++	}
++
+ 	return 0;
+ err_pmruntime:
+ 	pm_runtime_put_sync(&ofdev->dev);
+@@ -402,6 +409,7 @@ static const struct of_device_id of_platform_serial_table[] = {
+ 	{ .compatible = "ti,da830-uart", .data = (void *)PORT_DA830, },
+ 	{ .compatible = "nuvoton,wpcm450-uart", .data = (void *)PORT_NPCM, },
+ 	{ .compatible = "nuvoton,npcm750-uart", .data = (void *)PORT_NPCM, },
++	{ .compatible = "airoha,en7523-uart", .data = (void *)PORT_16550A, },
+ 	{ /* end of list */ },
+ };
+ MODULE_DEVICE_TABLE(of, of_platform_serial_table);
+diff --git a/drivers/tty/serial/8250/Kconfig b/drivers/tty/serial/8250/Kconfig
+index 1d3f7e57e959..3119e08ea331 100644
+--- a/drivers/tty/serial/8250/Kconfig
++++ b/drivers/tty/serial/8250/Kconfig
+@@ -371,6 +371,14 @@ config SERIAL_8250_BCM2835AUX
+ 
+ 	  If unsure, say N.
+ 
++config SERIAL_8250_AIROHA
++	bool "Airoha EN7523/AN7581 16550A UART baud-rate support" if COMPILE_TEST
++	depends on SERIAL_8250_CONSOLE
++	default ARCH_AIROHA
++	help
++	  Enable custom baud-rate divisor programming for Airoha EN7523,
++	  AN7581, and AN7583 8250-compatible UART controllers.
++
+ config SERIAL_8250_FSL
+ 	tristate "Freescale 16550 UART support" if COMPILE_TEST && !(PPC || ARM || ARM64)
+ 	depends on SERIAL_8250
+diff --git a/drivers/tty/serial/8250/Makefile b/drivers/tty/serial/8250/Makefile
+index 330dd6cf7c83..3379d8af758e 100644
+--- a/drivers/tty/serial/8250/Makefile
++++ b/drivers/tty/serial/8250/Makefile
+@@ -34,6 +34,7 @@ obj-$(CONFIG_SERIAL_8250_EM)		+= 8250_em.o
+ obj-$(CONFIG_SERIAL_8250_EXAR)		+= 8250_exar.o
+ obj-$(CONFIG_SERIAL_8250_EXAR_ST16C554)	+= 8250_exar_st16c554.o
+ obj-$(CONFIG_SERIAL_8250_FOURPORT)	+= 8250_fourport.o
++obj-$(CONFIG_SERIAL_8250_AIROHA)	+= 8250_en7523.o
+ obj-$(CONFIG_SERIAL_8250_FSL)		+= 8250_fsl.o
+ obj-$(CONFIG_SERIAL_8250_HP300)		+= 8250_hp300.o
+ obj-$(CONFIG_SERIAL_8250_INGENIC)	+= 8250_ingenic.o
+diff --git a/include/linux/serial_8250.h b/include/linux/serial_8250.h
+index eeb868e93e15..5822c6518ce5 100644
+--- a/include/linux/serial_8250.h
++++ b/include/linux/serial_8250.h
+@@ -208,6 +208,8 @@ void serial8250_do_break_ctl(struct uart_port *port, int break_state);
+ void serial8250_do_set_divisor(struct uart_port *port, unsigned int baud,
+ 			       unsigned int quot);
+ int fsl8250_handle_irq(struct uart_port *port);
++void en7523_set_divisor(struct uart_port *port, unsigned int baud,
++			unsigned int quot, unsigned int quot_frac);
+ void serial8250_handle_irq_locked(struct uart_port *port, unsigned int iir);
+ int serial8250_handle_irq(struct uart_port *port, unsigned int iir);
+ u16 serial8250_rx_chars(struct uart_8250_port *up, u16 lsr);

@@ -1,0 +1,22 @@
+From a82747bfb4c15031c7b23ab29d06413c8249b49e Mon Sep 17 00:00:00 2001
+From: grislux55 <jebchou.hg@gmail.com>
+Date: Sat, 12 Dec 2026 11:02:51 +0800
+Subject: [PATCH] PCI: mediatek-gen3: document sec_base and perstout_resets kerneldoc fields
+---
+
+diff --git a/drivers/pci/controller/pcie-mediatek-gen3.c b/drivers/pci/controller/pcie-mediatek-gen3.c
+index 746f413cbdd3..df9f26b7d4b8 100644
+--- a/drivers/pci/controller/pcie-mediatek-gen3.c
++++ b/drivers/pci/controller/pcie-mediatek-gen3.c
+@@ -195,9 +195,11 @@ struct mtk_msi_set {
+  * struct mtk_gen3_pcie - PCIe port information
+  * @dev: pointer to PCIe device
+  * @base: IO mapped register base
++ * @sec_base: secondary IO mapped register base for 2-lane bonding
+  * @reg_base: physical register base
+  * @mac_reset: MAC reset control
+  * @phy_resets: PHY reset controllers
++ * @perstout_resets: PERSTOUT reset controllers
+  * @phy: PHY controller block
+  * @clks: PCIe clocks
+  * @num_clks: PCIe clocks count for this port

@@ -1,0 +1,24 @@
+From 149bc1829e6fc23021599da41b1a5fd64b789a1f Mon Sep 17 00:00:00 2001
+From: grislux55 <jebchou.hg@gmail.com>
+Date: Mon, 14 Dec 2026 13:13:12 +0800
+Subject: [PATCH] net: airoha: disconnect PHY in airoha_dev_stop
+
+airoha_dev_open() attaches the PHY via phylink_of_phy_connect(), while airoha_dev_stop() only called phylink_stop() without phylink_disconnect_phy(). Reopening lan1 after preinit closed it failed with -EBUSY and left the PHY asserted in reset.
+---
+
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
+index 32059a151e68..b48a868f70b6 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -2839,8 +2839,10 @@ static int airoha_dev_stop(struct net_device *netdev)
+ 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+ 	struct airoha_gdm_port *port = dev->port;
+ 
+-	if (dev->phylink)
++	if (dev->phylink) {
+ 		phylink_stop(dev->phylink);
++		phylink_disconnect_phy(dev->phylink);
++	}
+ 
+ 	netif_tx_disable(netdev);
+ 	netif_carrier_off(netdev);

@@ -1,0 +1,24 @@
+From 91ecd37bd980befe41d85b64dc1a181b1f854f02 Mon Sep 17 00:00:00 2001
+From: grislux55 <jebchou.hg@gmail.com>
+Date: Mon, 14 Dec 2026 13:13:13 +0800
+Subject: [PATCH] crypto: eip93: use devm_request_irq instead of IRQF_ONESHOT without thread_fn
+
+eip93_irq_handler is a hard-IRQ handler with no threaded handler. Passing thread_fn=NULL with IRQF_ONESHOT triggers __setup_irq WARN on Linux 7.3.
+---
+
+diff --git a/drivers/crypto/inside-secure/eip93/eip93-main.c b/drivers/crypto/inside-secure/eip93/eip93-main.c
+index e62785952b0d..a4b93ecce9b5 100644
+--- a/drivers/crypto/inside-secure/eip93/eip93-main.c
++++ b/drivers/crypto/inside-secure/eip93/eip93-main.c
+@@ -430,9 +430,8 @@ static int eip93_crypto_probe(struct platform_device *pdev)
+ 	if (eip93->irq < 0)
+ 		return eip93->irq;
+ 
+-	ret = devm_request_threaded_irq(eip93->dev, eip93->irq, eip93_irq_handler,
+-					NULL, IRQF_ONESHOT,
+-					dev_name(eip93->dev), eip93);
++	ret = devm_request_irq(eip93->dev, eip93->irq, eip93_irq_handler, 0,
++			       dev_name(eip93->dev), eip93);
+ 	if (ret)
+ 		return ret;
+ 

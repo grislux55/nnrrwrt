@@ -1,0 +1,214 @@
+From 9aa90bae8cc010814cea1635391181bcb37c4e78 Mon Sep 17 00:00:00 2001
+From: grislux55 <jebchou.hg@gmail.com>
+Date: Fri, 11 Dec 2026 19:12:57 +0800
+Subject: [PATCH] net: airoha: prevent QDMA RX ring over-consumption and OOM stall
+
+airoha_qdma_fill_rx_queue() intentionally leaves the descriptor at q->head
+unposted (q->queued < q->ndesc - 1) so REG_RX_CPU_IDX never equals
+REG_RX_DMA_IDX while buffers remain posted. However,
+airoha_qdma_rx_process() previously looped on (done < budget) without
+checking q->queued and never cleared QDMA_DESC_DONE_MASK on consumed
+descriptors.
+
+Once a ring has wrapped at least once, q->desc[q->head] still carries
+QDMA_DESC_DONE_MASK from the previous lap. When all ndesc - 1 posted
+descriptors complete before a single NAPI poll (such as 31 frames on a
+32-descriptor ring or 127 frames on a 128-descriptor ring with budget >= 64
+or 128), the poll walks past q->head across unposted descriptors, drives
+q->queued negative, double-recycles page_pool buffers, and causes
+airoha_qdma_fill_rx_queue() to write REG_RX_CPU_IDX == REG_RX_DMA_IDX.
+Hardware interprets CPU_IDX == DMA_IDX as zero available RX descriptors,
+permanently stalling the ring and asserting FE_CPORT_PORT_XFC_MASK
+backpressure across CDM2 -> PSE -> GDM2 -> PON MBI RX.
+
+In addition, RX_NO_CPU_DSCP interrupts are enabled in QDMA hardware via
+INT_RX1_MASK/INT_RX2_MASK, but airoha_irq_handler() only masked and
+dispatched RX_DONE bits while leaving empty-ring recovery unscheduled if
+page_pool allocation fails under transient memory pressure.
+
+Bound airoha_qdma_rx_process() by q->queued, clear desc->ctrl upon
+consumption, handle and mask RX_NO_CPU_DSCP alongside RX_DONE in
+airoha_irq_handler(), and tier interrupt re-arming in
+airoha_qdma_rx_napi_poll() against the hardware low-watermark threshold
+q->rx_thr: leave RX interrupts masked and schedule delayed refill_work when
+q->queued is zero, re-arm only RX_DONE plus delayed refill_work while
+0 < q->queued <= q->rx_thr so RX_NO_CPU_DSCP cannot spin under transient
+memory pressure, and re-arm both RX_DONE and RX_NO_CPU_DSCP once
+q->queued exceeds q->rx_thr.
+
+Signed-off-by: grislux55 <jebchou.hg@gmail.com>
+---
+
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
+index d1b88693559e..3bc65b6661ad 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -784,7 +784,7 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ 	int qid = q - &qdma->q_rx[0];
+ 	int done = 0;
+ 
+-	while (done < budget) {
++	while (q->queued && done < budget) {
+ 		struct airoha_queue_entry *e = &q->entry[q->tail];
+ 		struct airoha_qdma_desc *desc = &q->desc[q->tail];
+ 		u32 hash, reason, msg0, msg1, desc_ctrl;
+@@ -799,6 +799,7 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ 			break;
+ 
+ 		dma_rmb();
++		WRITE_ONCE(desc->ctrl, 0);
+ 
+ 		q->tail = (q->tail + 1) % q->ndesc;
+ 		q->queued--;
+@@ -940,6 +941,18 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ 	return done;
+ }
+ 
++#define AIROHA_RX_REFILL_DELAY_MS	10
++
++static void airoha_qdma_rx_refill_work(struct work_struct *work)
++{
++	struct airoha_queue *q = container_of(work, struct airoha_queue,
++					      refill_work.work);
++
++	local_bh_disable();
++	napi_schedule(&q->napi);
++	local_bh_enable();
++}
++
+ static int airoha_qdma_rx_napi_poll(struct napi_struct *napi, int budget)
+ {
+ 	struct airoha_queue *q = container_of(napi, struct airoha_queue, napi);
+@@ -952,16 +965,36 @@ static int airoha_qdma_rx_napi_poll(struct napi_struct *napi, int budget)
+ 
+ 	if (done < budget && napi_complete_done(napi, done)) {
+ 		struct airoha_qdma *qdma = q->qdma;
+-		int i, qid = q - &qdma->q_rx[0];
+-		int intr_reg = qid < RX_DONE_HIGH_OFFSET ? QDMA_INT_REG_IDX1
+-							 : QDMA_INT_REG_IDX2;
++		int i, intr_reg, qid = q - &qdma->q_rx[0];
++		u32 intr_mask;
++
++		if (unlikely(!q->queued)) {
++			schedule_delayed_work(&q->refill_work,
++					      msecs_to_jiffies(AIROHA_RX_REFILL_DELAY_MS));
++			return done;
++		}
++
++		if (qid < RX_DONE_HIGH_OFFSET) {
++			intr_reg = QDMA_INT_REG_IDX1;
++			intr_mask = q->queued > q->rx_thr ?
++				    INT_RX1_MASK(BIT(qid)) : BIT(qid);
++		} else {
++			intr_reg = QDMA_INT_REG_IDX2;
++			intr_mask = q->queued > q->rx_thr ?
++				    INT_RX2_MASK(BIT(qid)) :
++				    BIT(qid - RX_DONE_HIGH_OFFSET);
++		}
++
++		if (unlikely(q->queued <= q->rx_thr))
++			schedule_delayed_work(&q->refill_work,
++					      msecs_to_jiffies(AIROHA_RX_REFILL_DELAY_MS));
+ 
+ 		for (i = 0; i < ARRAY_SIZE(qdma->irq_banks); i++) {
+ 			if (!(BIT(qid) & RX_IRQ_BANK_PIN_MASK(i)))
+ 				continue;
+ 
+ 			airoha_qdma_irq_enable(&qdma->irq_banks[i], intr_reg,
+-					       BIT(qid % RX_DONE_HIGH_OFFSET));
++					       intr_mask);
+ 		}
+ 	}
+ 
+@@ -1007,6 +1040,7 @@ static int airoha_qdma_init_rx_queue(struct airoha_queue *q,
+ 	}
+ 
+ 	q->ndesc = ndesc;
++	INIT_DELAYED_WORK(&q->refill_work, airoha_qdma_rx_refill_work);
+ 	netif_napi_add_weight(eth->napi_dev, &q->napi,
+ 			      airoha_qdma_rx_napi_poll,
+ 			      clamp_t(unsigned int, READ_ONCE(rx_napi_weight),
+@@ -1018,6 +1052,7 @@ static int airoha_qdma_init_rx_queue(struct airoha_queue *q,
+ 			FIELD_PREP(RX_RING_SIZE_MASK, ndesc));
+ 
+ 	thr = clamp(ndesc >> 3, 1, 32);
++	q->rx_thr = thr;
+ 	airoha_qdma_rmw(qdma, REG_RX_RING_SIZE(qid), RX_RING_THR_MASK,
+ 			FIELD_PREP(RX_RING_THR_MASK, thr));
+ 	airoha_qdma_rmw(qdma, REG_RX_DMA_IDX(qid), RX_RING_DMA_IDX_MASK,
+@@ -1735,16 +1770,27 @@ static irqreturn_t airoha_irq_handler(int irq, void *dev_instance)
+ 	if (!test_bit(DEV_STATE_INITIALIZED, &qdma->eth->state))
+ 		return IRQ_NONE;
+ 
+-	rx_intr1 = intr[1] & RX_DONE_LOW_INT_MASK;
++	rx_intr1 = intr[1] & (RX_DONE_LOW_INT_MASK |
++			      RX_NO_CPU_DSCP_LOW_INT_MASK);
+ 	if (rx_intr1) {
+-		airoha_qdma_irq_disable(irq_bank, QDMA_INT_REG_IDX1, rx_intr1);
+-		rx_intr_mask |= rx_intr1;
++		u32 qmask = (rx_intr1 & RX_DONE_LOW_INT_MASK) |
++			    (rx_intr1 >> RX_NO_CPU_DSCP_LOW_OFFSET);
++
++		airoha_qdma_irq_disable(irq_bank, QDMA_INT_REG_IDX1,
++					INT_RX1_MASK(qmask));
++		rx_intr_mask |= qmask;
+ 	}
+ 
+-	rx_intr2 = intr[2] & RX_DONE_HIGH_INT_MASK;
++	rx_intr2 = intr[2] & (RX_DONE_HIGH_INT_MASK |
++			      RX_NO_CPU_DSCP_HIGH_INT_MASK);
+ 	if (rx_intr2) {
+-		airoha_qdma_irq_disable(irq_bank, QDMA_INT_REG_IDX2, rx_intr2);
+-		rx_intr_mask |= (rx_intr2 << 16);
++		u32 qmask = ((rx_intr2 & RX_DONE_HIGH_INT_MASK) <<
++			     RX_DONE_HIGH_OFFSET) |
++			    (rx_intr2 & RX_NO_CPU_DSCP_HIGH_INT_MASK);
++
++		airoha_qdma_irq_disable(irq_bank, QDMA_INT_REG_IDX2,
++					INT_RX2_MASK(qmask));
++		rx_intr_mask |= qmask;
+ 	}
+ 
+ 	for (i = 0; rx_intr_mask && i < ARRAY_SIZE(qdma->q_rx); i++) {
+@@ -1859,6 +1905,7 @@ static void airoha_qdma_cleanup(struct airoha_eth *eth,
+ 		if (!qdma->q_rx[i].ndesc)
+ 			continue;
+ 
++		cancel_delayed_work_sync(&qdma->q_rx[i].refill_work);
+ 		netif_napi_del(&qdma->q_rx[i].napi);
+ 		airoha_qdma_cleanup_rx_queue(&qdma->q_rx[i]);
+ 		if (qdma->q_rx[i].page_pool) {
+@@ -1960,6 +2007,7 @@ static void airoha_qdma_stop_napi(struct airoha_qdma *qdma)
+ 			continue;
+ 
+ 		napi_disable(&qdma->q_rx[i].napi);
++		cancel_delayed_work_sync(&qdma->q_rx[i].refill_work);
+ 	}
+ }
+ 
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.h b/drivers/net/ethernet/airoha/airoha_eth.h
+index abdde0d3573d..92939dfc7747 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -15,6 +15,7 @@
+ #include <linux/netdevice.h>
+ #include <linux/reset.h>
+ #include <linux/soc/airoha/airoha_offload.h>
++#include <linux/workqueue.h>
+ #include <net/dsa.h>
+ 
+ #define AIROHA_MAX_NUM_GDM_PORTS	4
+@@ -209,11 +210,13 @@ struct airoha_queue {
+ 	int queued;
+ 	int ndesc;
+ 	int free_thr;
++	int rx_thr;
+ 	int buf_size;
+ 	bool txq_stopped;
+ 	bool flushing;
+ 
+ 	struct napi_struct napi;
++	struct delayed_work refill_work;
+ 	struct page_pool *page_pool;
+ 	struct sk_buff *skb;
+ 

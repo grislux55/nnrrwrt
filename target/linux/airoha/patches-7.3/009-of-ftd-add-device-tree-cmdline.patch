@@ -1,0 +1,20 @@
+From 763f25257eb28719fa6213514020c97e71ab022c Mon Sep 17 00:00:00 2001
+From: OpenWrt community <openwrt-devel@lists.openwrt.org>
+Date: Wed, 13 Jul 2022 13:52:28 +0200
+Subject: [PATCH] of/ftd: add device tree cmdline
+---
+
+diff --git a/drivers/of/fdt.c b/drivers/of/fdt.c
+index a64afc3ded3d..485be738d579 100644
+--- a/drivers/of/fdt.c
++++ b/drivers/of/fdt.c
+@@ -1124,6 +1124,9 @@ int __init early_init_dt_scan_chosen(char *cmdline)
+ 	p = of_get_flat_dt_prop(node, "bootargs", &l);
+ 	if (p != NULL && l > 0)
+ 		strscpy(cmdline, p, min(l, COMMAND_LINE_SIZE));
++	p = of_get_flat_dt_prop(node, "bootargs-append", &l);
++	if (p != NULL && l > 0)
++		strlcat(cmdline, p, COMMAND_LINE_SIZE);
+ 
+ handle_cmdline:
+ 	/*

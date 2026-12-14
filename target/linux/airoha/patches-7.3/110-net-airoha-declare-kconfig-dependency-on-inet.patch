@@ -1,0 +1,18 @@
+From 1951e5a587f4140e5bb3d6028cdfb2a3032e5f50 Mon Sep 17 00:00:00 2001
+From: grislux55 <jebchou.hg@gmail.com>
+Date: Sat, 12 Dec 2026 10:31:58 +0800
+Subject: [PATCH] net: airoha: declare Kconfig dependency on INET
+---
+
+diff --git a/drivers/net/ethernet/airoha/Kconfig b/drivers/net/ethernet/airoha/Kconfig
+index 9cec3b70da13..6a30c447cb93 100644
+--- a/drivers/net/ethernet/airoha/Kconfig
++++ b/drivers/net/ethernet/airoha/Kconfig
+@@ -17,6 +17,7 @@ config NET_AIROHA_NPU
+ 
+ config NET_AIROHA
+ 	tristate "Airoha SoC Gigabit Ethernet support"
++	depends on INET
+ 	depends on NET_DSA || !NET_DSA
+ 	select NET_AIROHA_NPU
+ 	select PAGE_POOL

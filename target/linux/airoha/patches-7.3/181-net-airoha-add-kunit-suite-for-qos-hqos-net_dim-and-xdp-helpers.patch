@@ -1,0 +1,270 @@
+From 4cd038cc006abc6252155387fecc1ae118f89d22 Mon Sep 17 00:00:00 2001
+From: grislux55 <jebchou.hg@gmail.com>
+Date: Sun, 13 Dec 2026 23:48:53 +0800
+Subject: [PATCH] net: airoha: add KUnit suite for QoS, HQoS, net_dim, and XDP helpers
+
+Add airoha_hwaccel KUnit test suite covering FLOW_ACTION_PRIORITY and
+DSCP queue selection, 32-channel QDMA and active PON T-CONT validation,
+per-client MAC HQoS table parsing and FOE qdata/shaper binding,
+REG_RX_DELAY_INT_IDX 20us-step encoding, and Native XDP single-page MTU
+invariants.
+---
+
+diff --git a/drivers/net/ethernet/airoha/Makefile b/drivers/net/ethernet/airoha/Makefile
+index 0e625bf3c25f..105cba709d2d 100644
+--- a/drivers/net/ethernet/airoha/Makefile
++++ b/drivers/net/ethernet/airoha/Makefile
+@@ -6,5 +6,5 @@
+ obj-$(CONFIG_NET_AIROHA) += airoha-eth.o
+ airoha-eth-y := airoha_eth.o airoha_pon.o airoha_ppe.o
+ airoha-eth-$(CONFIG_DEBUG_FS) += airoha_ppe_debugfs.o
+-airoha-eth-$(CONFIG_NET_AIROHA_PON_KUNIT_TEST) += airoha_pon_kunit.o
++airoha-eth-$(CONFIG_NET_AIROHA_PON_KUNIT_TEST) += airoha_pon_kunit.o airoha_hwaccel_kunit.o
+ obj-$(CONFIG_NET_AIROHA_NPU) += airoha_npu.o
+diff --git a/drivers/net/ethernet/airoha/airoha_hwaccel_kunit.c b/drivers/net/ethernet/airoha/airoha_hwaccel_kunit.c
+new file mode 100644
+index 000000000000..51c5fba40a0e
+--- /dev/null
++++ b/drivers/net/ethernet/airoha/airoha_hwaccel_kunit.c
+@@ -0,0 +1,241 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KUnit tests for Airoha AN7581 hardware acceleration helpers:
++ * 32-channel QDMA QoS/DSCP selection, per-client MAC HQoS parsing and
++ * FOE qdata binding, net_dim RX delay register encoding, and Native XDP
++ * single-page MTU/headroom invariants.
++ */
++
++#include <kunit/test.h>
++#include <linux/etherdevice.h>
++#include <linux/if_vlan.h>
++#include <net/flow_offload.h>
++#include <net/route.h>
++
++#include "airoha_regs.h"
++#include "airoha_eth.h"
++
++static void airoha_hwaccel_test_qos_select(struct kunit *test)
++{
++	struct flow_action_entry act = {};
++	u8 dsfield = 0;
++
++	/* Explicit FLOW_ACTION_PRIORITY wins over DSCP. */
++	KUNIT_EXPECT_EQ(test, airoha_ppe_select_qos_queue(true, 6, 0x00), 6U);
++	KUNIT_EXPECT_EQ(test, airoha_ppe_select_qos_queue(true, 11, 0xb8), 3U);
++
++	/* Without explicit priority, DSCP maps via rt_tos2priority() % 8. */
++	KUNIT_EXPECT_EQ(test, airoha_ppe_select_qos_queue(false, 0, 0x00), 0U);
++	KUNIT_EXPECT_EQ(test, airoha_ppe_select_qos_queue(false, 0, 0xb8),
++			(u8)(rt_tos2priority(0xb8) % AIROHA_NUM_QOS_QUEUES));
++
++	/* IPv4 TOS/DSCP mangle at offset 0 (byte 1 of IPv4 header). */
++	act.id = FLOW_ACTION_MANGLE;
++	act.mangle.htype = FLOW_ACT_MANGLE_HDR_TYPE_IP4;
++	act.mangle.offset = 0;
++	act.mangle.mask = (__force u32)cpu_to_be32(0xff03ffffU);
++	act.mangle.val = (__force u32)cpu_to_be32(0x00b80000U);
++	dsfield = 0x03; /* preserve ECN bits */
++	KUNIT_EXPECT_EQ(test, airoha_ppe_parse_mangle_dsfield(&act, &dsfield), 1);
++	KUNIT_EXPECT_EQ(test, dsfield, (u8)0xbb);
++
++	/* IPv6 Traffic Class mangle at offset 0 (bits 27..20 of word 0). */
++	act.mangle.htype = FLOW_ACT_MANGLE_HDR_TYPE_IP6;
++	act.mangle.offset = 0;
++	act.mangle.mask = (__force u32)cpu_to_be32(0xf00fffffU);
++	act.mangle.val = (__force u32)cpu_to_be32(0x0b800000U);
++	dsfield = 0x00;
++	KUNIT_EXPECT_EQ(test, airoha_ppe_parse_mangle_dsfield(&act, &dsfield), 1);
++	KUNIT_EXPECT_EQ(test, dsfield, (u8)0xb8);
++
++	/* Non-DSCP mangle (e.g. IPv4 total-length bytes) is ignored. */
++	act.mangle.htype = FLOW_ACT_MANGLE_HDR_TYPE_IP4;
++	act.mangle.mask = (__force u32)cpu_to_be32(0xffff0000U);
++	act.mangle.val = (__force u32)cpu_to_be32(0x000005dcU);
++	KUNIT_EXPECT_EQ(test, airoha_ppe_parse_mangle_dsfield(&act, &dsfield), 0);
++}
++
++static void airoha_hwaccel_test_qos_channel_validation(struct kunit *test)
++{
++	struct airoha_gdm_dev *dev;
++	u32 chan = 0;
++
++	dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
++
++	/* Non-PON port allows full 32-channel QDMA space (0..31). */
++	KUNIT_EXPECT_EQ(test, airoha_qos_validate_channel(dev, 0, &chan), 0);
++	KUNIT_EXPECT_EQ(test, chan, 0U);
++	KUNIT_EXPECT_EQ(test, airoha_qos_validate_channel(dev, 31, &chan), 0);
++	KUNIT_EXPECT_EQ(test, chan, 31U);
++	KUNIT_EXPECT_EQ(test, airoha_qos_validate_channel(dev, 32, &chan),
++			-EINVAL);
++
++	/* Reserved HQoS channel range sits cleanly inside 0..31 above ports. */
++	KUNIT_EXPECT_GE(test, AIROHA_HQOS_CHAN_BASE, 16);
++	KUNIT_EXPECT_LE(test, AIROHA_HQOS_CHAN_BASE + AIROHA_HQOS_CHAN_COUNT,
++			AIROHA_NUM_QOS_CHANNELS);
++
++	/* PON port only permits currently active OLT T-CONT channels. */
++	set_bit(AIROHA_DEV_F_PON, &dev->flags);
++	dev->pon_qdma_tag = AIROHA_PON_QDMA_VALID |
++			    FIELD_PREP(AIROHA_PON_QDMA_TCONT_MASK, 3);
++	KUNIT_EXPECT_EQ(test, airoha_qos_validate_channel(dev, 3, &chan), 0);
++	KUNIT_EXPECT_EQ(test, chan, 3U);
++	KUNIT_EXPECT_EQ(test, airoha_qos_validate_channel(dev, 4, &chan),
++			-EINVAL);
++}
++
++static void airoha_hwaccel_test_hqos_parse_and_apply(struct kunit *test)
++{
++	const u8 mac_a[ETH_ALEN] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
++	const u8 mac_b[ETH_ALEN] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee };
++	const u8 mac_other[ETH_ALEN] = { 0x02, 0x99, 0x88, 0x77, 0x66, 0x55 };
++	struct airoha_hqos_table *tbl;
++	u32 qdata;
++
++	tbl = kunit_kzalloc(test, sizeof(*tbl), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, tbl);
++
++	/* Empty / comment-only input produces zero clients. */
++	KUNIT_EXPECT_EQ(test, airoha_hqos_parse_table("# comment\n  \n", tbl), 0);
++	KUNIT_EXPECT_EQ(test, tbl->count, (u8)0);
++
++	/* Valid two-client config with comments and asymmetric limits. */
++	KUNIT_EXPECT_EQ(test,
++			airoha_hqos_parse_table(
++				"# per-client limits\n"
++				"02:11:22:33:44:55 50000 200000\n"
++				"02:aa:bb:cc:dd:ee 0 100000\n",
++				tbl),
++			0);
++	KUNIT_ASSERT_EQ(test, tbl->count, (u8)2);
++	KUNIT_EXPECT_TRUE(test, ether_addr_equal(tbl->clients[0].mac, mac_a));
++	KUNIT_EXPECT_EQ(test, tbl->clients[0].up_kbps, 50000U);
++	KUNIT_EXPECT_EQ(test, tbl->clients[0].down_kbps, 200000U);
++	KUNIT_EXPECT_EQ(test, tbl->clients[0].down_chan,
++			(u8)(AIROHA_HQOS_CHAN_BASE + 1));
++	KUNIT_EXPECT_EQ(test, tbl->clients[0].up_shaper_id,
++			(u8)AIROHA_HQOS_SHAPER_BASE);
++	KUNIT_EXPECT_TRUE(test, ether_addr_equal(tbl->clients[1].mac, mac_b));
++	KUNIT_EXPECT_EQ(test, tbl->clients[1].up_kbps, 0U);
++	KUNIT_EXPECT_EQ(test, tbl->clients[1].down_kbps, 100000U);
++
++	/* Downlink to mac_a overrides QDMA channel while preserving QID. */
++	qdata = FIELD_PREP(AIROHA_FOE_CHANNEL, 2) |
++		FIELD_PREP(AIROHA_FOE_QID, 5) |
++		FIELD_PREP(AIROHA_FOE_SHAPER_ID, AIROHA_HQOS_SHAPER_NONE);
++	KUNIT_EXPECT_TRUE(test,
++			  airoha_hqos_apply_qdata(tbl, true, false,
++						  mac_other, mac_a, &qdata));
++	KUNIT_EXPECT_EQ(test, (u32)FIELD_GET(AIROHA_FOE_CHANNEL, qdata),
++			(u32)tbl->clients[0].down_chan);
++	KUNIT_EXPECT_EQ(test, (u32)FIELD_GET(AIROHA_FOE_QID, qdata), 5U);
++	KUNIT_EXPECT_EQ(test, (u32)FIELD_GET(AIROHA_FOE_SHAPER_ID, qdata),
++			(u32)AIROHA_HQOS_SHAPER_NONE);
++
++	/* Uplink from mac_a toward PON preserves OLT T-CONT and sets shaper. */
++	qdata = FIELD_PREP(AIROHA_FOE_CHANNEL, 3) |
++		FIELD_PREP(AIROHA_FOE_QID, 6) |
++		FIELD_PREP(AIROHA_FOE_SHAPER_ID, AIROHA_HQOS_SHAPER_NONE);
++	KUNIT_EXPECT_TRUE(test,
++			  airoha_hqos_apply_qdata(tbl, false, true,
++						  mac_a, mac_other, &qdata));
++	KUNIT_EXPECT_EQ(test, (u32)FIELD_GET(AIROHA_FOE_CHANNEL, qdata), 3U);
++	KUNIT_EXPECT_EQ(test, (u32)FIELD_GET(AIROHA_FOE_QID, qdata), 6U);
++	KUNIT_EXPECT_EQ(test, (u32)FIELD_GET(AIROHA_FOE_SHAPER_ID, qdata),
++			(u32)tbl->clients[0].up_shaper_id);
++
++	/* Unmatched MAC leaves qdata untouched. */
++	qdata = FIELD_PREP(AIROHA_FOE_CHANNEL, 1) |
++		FIELD_PREP(AIROHA_FOE_QID, 2) |
++		FIELD_PREP(AIROHA_FOE_SHAPER_ID, AIROHA_HQOS_SHAPER_NONE);
++	KUNIT_EXPECT_FALSE(test,
++			   airoha_hqos_apply_qdata(tbl, true, false,
++						   mac_other, mac_other,
++						   &qdata));
++	KUNIT_EXPECT_EQ(test, (u32)FIELD_GET(AIROHA_FOE_CHANNEL, qdata), 1U);
++
++	/* Invalid MAC, over-limit rate, or zero/zero pair is rejected. */
++	KUNIT_EXPECT_EQ(test,
++			airoha_hqos_parse_table("not-a-mac 1000 1000\n", tbl),
++			-EINVAL);
++	KUNIT_EXPECT_EQ(test,
++			airoha_hqos_parse_table(
++				"02:11:22:33:44:55 99999999 0\n", tbl),
++			-ERANGE);
++	KUNIT_EXPECT_EQ(test,
++			airoha_hqos_parse_table(
++				"02:11:22:33:44:55 0 0\n", tbl),
++			-EINVAL);
++
++	/* Explicit clear resets the table cleanly. */
++	KUNIT_EXPECT_EQ(test, airoha_hqos_parse_table("clear\n", tbl), 0);
++	KUNIT_EXPECT_EQ(test, tbl->count, (u8)0);
++}
++
++static void airoha_hwaccel_test_rx_delay_int_encoding(struct kunit *test)
++{
++	u32 val;
++
++	/* Zero delay / single packet disables hardware coalescing. */
++	KUNIT_EXPECT_EQ(test, airoha_qdma_encode_rx_delay_int(0, 0), 0U);
++	KUNIT_EXPECT_EQ(test, airoha_qdma_encode_rx_delay_int(0, 1), 0U);
++
++	/* Standard 20us-step DIM profiles. */
++	val = airoha_qdma_encode_rx_delay_int(20, 8);
++	KUNIT_EXPECT_EQ(test, (u32)FIELD_GET(RX_DELAY_INT_MAX_PKT_MASK, val), 8U);
++	KUNIT_EXPECT_EQ(test, (u32)FIELD_GET(RX_DELAY_INT_MAX_TIME_MASK, val), 1U);
++
++	val = airoha_qdma_encode_rx_delay_int(80, 64);
++	KUNIT_EXPECT_EQ(test, (u32)FIELD_GET(RX_DELAY_INT_MAX_PKT_MASK, val), 64U);
++	KUNIT_EXPECT_EQ(test, (u32)FIELD_GET(RX_DELAY_INT_MAX_TIME_MASK, val), 4U);
++
++	/* Non-zero frames with 0 us still sets minimum 1-tick safety timer. */
++	val = airoha_qdma_encode_rx_delay_int(0, 16);
++	KUNIT_EXPECT_EQ(test, (u32)FIELD_GET(RX_DELAY_INT_MAX_PKT_MASK, val), 16U);
++	KUNIT_EXPECT_EQ(test, (u32)FIELD_GET(RX_DELAY_INT_MAX_TIME_MASK, val), 1U);
++
++	/* Time-only request chooses default 16-packet ceiling and rounds up. */
++	val = airoha_qdma_encode_rx_delay_int(25, 0);
++	KUNIT_EXPECT_EQ(test, (u32)FIELD_GET(RX_DELAY_INT_MAX_PKT_MASK, val), 16U);
++	KUNIT_EXPECT_EQ(test, (u32)FIELD_GET(RX_DELAY_INT_MAX_TIME_MASK, val), 2U);
++
++	/* Clamps smoothly at 255 frames / 255 ticks. */
++	val = airoha_qdma_encode_rx_delay_int(60000, 1000);
++	KUNIT_EXPECT_EQ(test, (u32)FIELD_GET(RX_DELAY_INT_MAX_PKT_MASK, val),
++			255U);
++	KUNIT_EXPECT_EQ(test, (u32)FIELD_GET(RX_DELAY_INT_MAX_TIME_MASK, val),
++			255U);
++}
++
++static void airoha_hwaccel_test_xdp_geometry(struct kunit *test)
++{
++	u32 max_mtu = airoha_xdp_max_mtu();
++
++	/* Must accommodate standard Ethernet + PPPoE + double VLAN frames. */
++	KUNIT_EXPECT_GE(test, max_mtu, (u32)(ETH_DATA_LEN + 8));
++
++	/* Must fit inside a single 4 KiB page with XDP headroom + shinfo. */
++	KUNIT_EXPECT_LE(test,
++			max_mtu + VLAN_ETH_HLEN + VLAN_HLEN +
++			XDP_PACKET_HEADROOM +
++			SKB_DATA_ALIGN(sizeof(struct skb_shared_info)),
++			(u32)PAGE_SIZE);
++}
++
++static struct kunit_case airoha_hwaccel_test_cases[] = {
++	KUNIT_CASE(airoha_hwaccel_test_qos_select),
++	KUNIT_CASE(airoha_hwaccel_test_qos_channel_validation),
++	KUNIT_CASE(airoha_hwaccel_test_hqos_parse_and_apply),
++	KUNIT_CASE(airoha_hwaccel_test_rx_delay_int_encoding),
++	KUNIT_CASE(airoha_hwaccel_test_xdp_geometry),
++	{}
++};
++
++static struct kunit_suite airoha_hwaccel_test_suite = {
++	.name = "airoha_hwaccel",
++	.test_cases = airoha_hwaccel_test_cases,
++};
++
++kunit_test_suite(airoha_hwaccel_test_suite);

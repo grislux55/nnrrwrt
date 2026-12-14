@@ -1,0 +1,24 @@
+From d2b63dd4a7a405c57f07fc4d4f24e00ba1ffbd97 Mon Sep 17 00:00:00 2001
+From: Felix Fietkau <nbd@nbd.name>
+Date: Sat, 12 Dec 2026 01:32:29 +0800
+Subject: [PATCH] net: dsa: tag_mtk: add padding for tx packets
+---
+
+diff --git a/net/dsa/tag_mtk.c b/net/dsa/tag_mtk.c
+index c7dc7731675e..5138bcaaa35a 100644
+--- a/net/dsa/tag_mtk.c
++++ b/net/dsa/tag_mtk.c
+@@ -29,6 +29,13 @@ static struct sk_buff *mtk_tag_xmit(struct sk_buff *skb,
+ 
+ 	skb_set_queue_mapping(skb, dp->index);
+ 
++	/* The Ethernet switch we are interfaced with needs packets to be at
++	 * least 64 bytes (including FCS) otherwise their padding might be
++	 * corrupted. With tags enabled, we need to make sure that packets are
++	 * at least 68 bytes (including FCS and tag).
++	 */
++	eth_skb_pad(skb);
++
+ 	/* Build the special tag after the MAC Source Address. If VLAN header
+ 	 * is present, it's required that VLAN header and special tag is
+ 	 * being combined. Only in this way we can allow the switch can parse

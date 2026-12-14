@@ -1,0 +1,46 @@
+From 5dec9887554f22ee3216f2068706def93acdeafe Mon Sep 17 00:00:00 2001
+From: grislux55 <jebchou.hg@gmail.com>
+Date: Sat, 12 Dec 2026 01:34:11 +0800
+Subject: [PATCH] init: try mounting UBIFS rootfs when CONFIG_MTD_ROOTFS_ROOT_DEV is enabled
+---
+
+diff --git a/init/do_mounts.c b/init/do_mounts.c
+index 6bfc966f92e4..6bff2a187967 100644
+--- a/init/do_mounts.c
++++ b/init/do_mounts.c
+@@ -378,8 +378,35 @@ static inline void mount_block_root(char *root_device_name)
+ }
+ #endif /* CONFIG_BLOCK */
+ 
++#ifdef CONFIG_MTD_ROOTFS_ROOT_DEV
++static int __init mount_ubi_rootfs(void)
++{
++	int flags = MS_SILENT;
++	int err, tried = 0;
++
++	while (tried < 2) {
++		err = do_mount_root(saved_root_name, "ubifs", flags,
++				    root_mount_data);
++		switch (err) {
++		case -EACCES:
++			flags |= MS_RDONLY;
++			tried++;
++			break;
++		default:
++			return err;
++		}
++	}
++
++	return -EINVAL;
++}
++#endif
++
+ void __init mount_root(char *root_device_name)
+ {
++#ifdef CONFIG_MTD_ROOTFS_ROOT_DEV
++	if (!mount_ubi_rootfs())
++		return;
++#endif
+ 	switch (ROOT_DEV) {
+ 	case Root_NFS:
+ 		mount_nfs_root();

@@ -1,0 +1,22 @@
+From 9957ff7c5e75489d759fe46f900fed4c431f618b Mon Sep 17 00:00:00 2001
+From: A. Sverdlin <alexander.sverdlin@siemens.com>
+Date: Sat, 12 Dec 2026 01:32:29 +0800
+Subject: [PATCH] leds: trigger: netdev: Put netdev on activate error path
+---
+
+diff --git a/drivers/leds/trigger/ledtrig-netdev.c b/drivers/leds/trigger/ledtrig-netdev.c
+index 5b4e92c14dbb..c65df91c4f6d 100644
+--- a/drivers/leds/trigger/ledtrig-netdev.c
++++ b/drivers/leds/trigger/ledtrig-netdev.c
+@@ -779,8 +779,10 @@ static int netdev_trig_activate(struct led_classdev *led_cdev)
+ 	led_set_trigger_data(led_cdev, trigger_data);
+ 
+ 	rc = register_netdevice_notifier(&trigger_data->notifier);
+-	if (rc)
++	if (rc) {
++		dev_put(trigger_data->net_dev);
+ 		kfree(trigger_data);
++	}
+ 
+ 	return rc;
+ }

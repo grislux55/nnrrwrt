@@ -1,0 +1,22 @@
+From 68c28d13108fcfb7868682e9ed30e49980855ef0 Mon Sep 17 00:00:00 2001
+From: pbs05 <27010143+pbs05@users.noreply.github.com>
+Date: Mon, 7 Sep 2026 14:30:00 +0800
+Subject: [PATCH] net: airoha: disconnect PHY after shared QDMA teardown
+
+Disconnect the PHY at the end of airoha_dev_stop(), after the GDM port
+forwarding and LRO state have been torn down.
+---
+
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
+index d4dac0dff8d3..a941ace5ae55 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -2230,6 +2230,8 @@ static int airoha_dev_change_mtu(struct net_device *netdev, int mtu)
+ 	if (port->users)
+ 		airoha_dev_set_xmit_frame_size(netdev);
+ 
++	phylink_disconnect_phy(dev->phylink);
++
+ 	return 0;
+ }
+ 

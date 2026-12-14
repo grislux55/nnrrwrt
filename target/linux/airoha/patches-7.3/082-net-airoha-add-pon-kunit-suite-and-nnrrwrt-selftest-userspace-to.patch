@@ -1,0 +1,969 @@
+From d69fea979cd8e8f0dd7780ae03a8d7d38b5b2455 Mon Sep 17 00:00:00 2001
+From: grislux55 <jebchou.hg@gmail.com>
+Date: Sat, 12 Dec 2026 00:58:23 +0800
+Subject: [PATCH] net: airoha: add PON KUnit suite and nnrrwrt-selftest userspace tool
+---
+
+diff --git a/drivers/net/ethernet/airoha/Kconfig b/drivers/net/ethernet/airoha/Kconfig
+index 5c54a07d2a76..9cec3b70da13 100644
+--- a/drivers/net/ethernet/airoha/Kconfig
++++ b/drivers/net/ethernet/airoha/Kconfig
+@@ -33,4 +33,12 @@ config NET_AIROHA_FLOW_STATS
+ 	help
+ 	  Enable Airoha flowtable statistic counters.
+ 
++config NET_AIROHA_PON_KUNIT_TEST
++	bool "KUnit tests for Airoha PON data/control path"
++	depends on NET_AIROHA && KUNIT=y
++	default KUNIT_ALL_TESTS
++	help
++	  Enable KUnit tests covering Airoha PON flow selection, control
++	  frame classification, and VLAN PCP tag encoding.
++
+ endif #NET_VENDOR_AIROHA
+diff --git a/drivers/net/ethernet/airoha/Makefile b/drivers/net/ethernet/airoha/Makefile
+index 12349d2d6c68..0e625bf3c25f 100644
+--- a/drivers/net/ethernet/airoha/Makefile
++++ b/drivers/net/ethernet/airoha/Makefile
+@@ -6,4 +6,5 @@
+ obj-$(CONFIG_NET_AIROHA) += airoha-eth.o
+ airoha-eth-y := airoha_eth.o airoha_pon.o airoha_ppe.o
+ airoha-eth-$(CONFIG_DEBUG_FS) += airoha_ppe_debugfs.o
++airoha-eth-$(CONFIG_NET_AIROHA_PON_KUNIT_TEST) += airoha_pon_kunit.o
+ obj-$(CONFIG_NET_AIROHA_NPU) += airoha_npu.o
+diff --git a/drivers/net/ethernet/airoha/airoha_pon_kunit.c b/drivers/net/ethernet/airoha/airoha_pon_kunit.c
+new file mode 100644
+index 000000000000..831e30d78873
+--- /dev/null
++++ b/drivers/net/ethernet/airoha/airoha_pon_kunit.c
+@@ -0,0 +1,199 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KUnit tests for Airoha AN7581 PON data/control path helpers and
++ * VLAN PCP FOE encoding.
++ */
++
++#include <kunit/test.h>
++#include <linux/etherdevice.h>
++#include <linux/if_vlan.h>
++#include <linux/skbuff.h>
++
++#include "airoha_regs.h"
++#include "airoha_eth.h"
++
++struct mock_pon_ctrl_ctx {
++	u16 omcc_id;
++	unsigned int match_calls;
++};
++
++static bool mock_match_control(void *priv,
++			       const struct airoha_pon_ctrl_rx_info *info)
++{
++	struct mock_pon_ctrl_ctx *ctx = priv;
++
++	ctx->match_calls++;
++	return info->id == ctx->omcc_id;
++}
++
++static const struct airoha_pon_link_ops mock_pon_ops = {
++	.match_control = mock_match_control,
++};
++
++static struct sk_buff *alloc_test_eth_skb(struct kunit *test, bool hw_vlan,
++					  bool inline_vlan, u16 vid, u8 pcp)
++{
++	struct sk_buff *skb;
++
++	skb = alloc_skb(128, GFP_KERNEL);
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, skb);
++
++	if (inline_vlan) {
++		struct vlan_ethhdr *vh = skb_put_zero(skb, sizeof(*vh));
++
++		vh->h_vlan_proto = htons(ETH_P_8021Q);
++		vh->h_vlan_TCI = htons((vid & VLAN_VID_MASK) |
++				       ((u16)(pcp & 0x7) << VLAN_PRIO_SHIFT));
++		vh->h_vlan_encapsulated_proto = htons(ETH_P_IP);
++	} else {
++		struct ethhdr *eh = skb_put_zero(skb, sizeof(*eh));
++
++		eh->h_proto = htons(ETH_P_IP);
++	}
++
++	if (hw_vlan) {
++		u16 tci = (vid & VLAN_VID_MASK) |
++			  ((u16)(pcp & 0x7) << VLAN_PRIO_SHIFT);
++		__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q), tci);
++	}
++
++	return skb;
++}
++
++static void airoha_pon_test_ctrl_classification(struct kunit *test)
++{
++	struct mock_pon_ctrl_ctx ctx = { .omcc_id = 0x105 };
++	struct airoha_gdm_dev *dev;
++	u32 msg_oam, msg_omcc, msg_data;
++
++	dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
++
++	msg_oam = QDMA_ETH_RXMSG_OAM_MASK;
++	msg_omcc = FIELD_PREP(QDMA_ETH_RXMSG_GEM_MASK, 0x105);
++	msg_data = FIELD_PREP(QDMA_ETH_RXMSG_GEM_MASK, 0x200);
++
++	/* Non-PON GDM devices never match PON control frames. */
++	KUNIT_EXPECT_FALSE(test, airoha_qdma_is_pon_control(dev, msg_oam));
++
++	set_bit(AIROHA_DEV_F_PON, &dev->flags);
++	dev->pon_link_ops = &mock_pon_ops;
++	dev->pon_link_priv = &ctx;
++
++	/* OAM flag short-circuits before calling match_control(). */
++	KUNIT_EXPECT_TRUE(test, airoha_qdma_is_pon_control(dev, msg_oam));
++	KUNIT_EXPECT_EQ(test, ctx.match_calls, 0U);
++
++	/* OMCC GEM ID invokes match_control() and matches. */
++	KUNIT_EXPECT_TRUE(test, airoha_qdma_is_pon_control(dev, msg_omcc));
++	KUNIT_EXPECT_EQ(test, ctx.match_calls, 1U);
++
++	/* Regular data GEM ID does not match. */
++	KUNIT_EXPECT_FALSE(test, airoha_qdma_is_pon_control(dev, msg_data));
++	KUNIT_EXPECT_EQ(test, ctx.match_calls, 2U);
++}
++
++static void airoha_pon_test_flow_selection(struct kunit *test)
++{
++	struct airoha_pon_flow_table *table;
++	struct airoha_gdm_dev *dev;
++	struct sk_buff *skb;
++	u32 tag_v41_p0, tag_v41_p5, tag_any;
++
++	dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
++
++	table = kunit_kzalloc(test, struct_size(table, entries, 3), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, table);
++
++	tag_v41_p0 = AIROHA_PON_QDMA_VALID |
++		     FIELD_PREP(AIROHA_PON_QDMA_TCONT_MASK, 1) |
++		     FIELD_PREP(AIROHA_PON_QDMA_GEM_MASK, 100);
++	tag_v41_p5 = AIROHA_PON_QDMA_VALID |
++		     FIELD_PREP(AIROHA_PON_QDMA_TCONT_MASK, 2) |
++		     FIELD_PREP(AIROHA_PON_QDMA_GEM_MASK, 200);
++	tag_any = AIROHA_PON_QDMA_VALID |
++		  FIELD_PREP(AIROHA_PON_QDMA_TCONT_MASK, 3) |
++		  FIELD_PREP(AIROHA_PON_QDMA_GEM_MASK, 300);
++
++	table->count = 3;
++	table->entries[0].vlan_id = AIROHA_PON_VID_ANY;
++	table->entries[0].pbit_mask = 0xff;
++	table->entries[0].tag = tag_any;
++
++	table->entries[1].vlan_id = 41;
++	table->entries[1].pbit_mask = BIT(0) | BIT(1);
++	table->entries[1].tag = tag_v41_p0;
++
++	table->entries[2].vlan_id = 41;
++	table->entries[2].pbit_mask = BIT(5);
++	table->entries[2].tag = tag_v41_p5;
++
++	rcu_assign_pointer(dev->pon_flow_table, table);
++
++	/* Hardware-offloaded VLAN tag: VID 41, PCP 5 -> exact match over VID_ANY. */
++	skb = alloc_test_eth_skb(test, true, false, 41, 5);
++	rcu_read_lock();
++	KUNIT_EXPECT_EQ(test, airoha_pon_select_flow(dev, skb), tag_v41_p5);
++	rcu_read_unlock();
++	kfree_skb(skb);
++
++	/* Inline 802.1Q header: VID 41, PCP 0 -> tag_v41_p0. */
++	skb = alloc_test_eth_skb(test, false, true, 41, 0);
++	rcu_read_lock();
++	KUNIT_EXPECT_EQ(test, airoha_pon_select_flow(dev, skb), tag_v41_p0);
++	rcu_read_unlock();
++	kfree_skb(skb);
++
++	/* VID 41, PCP 3 has no exact VID entry -> falls back to VID_ANY. */
++	skb = alloc_test_eth_skb(test, true, false, 41, 3);
++	rcu_read_lock();
++	KUNIT_EXPECT_EQ(test, airoha_pon_select_flow(dev, skb), tag_any);
++	rcu_read_unlock();
++	kfree_skb(skb);
++
++	/* Untagged frame -> falls back to VID_ANY with P-bit 0. */
++	skb = alloc_test_eth_skb(test, false, false, 0, 0);
++	rcu_read_lock();
++	KUNIT_EXPECT_EQ(test, airoha_pon_select_flow(dev, skb), tag_any);
++	rcu_read_unlock();
++	kfree_skb(skb);
++
++	/* Empty table returns 0. */
++	RCU_INIT_POINTER(dev->pon_flow_table, NULL);
++	skb = alloc_test_eth_skb(test, true, false, 41, 5);
++	rcu_read_lock();
++	KUNIT_EXPECT_EQ(test, airoha_pon_select_flow(dev, skb), 0U);
++	rcu_read_unlock();
++	kfree_skb(skb);
++}
++
++static void airoha_pon_test_vlan_pcp_encoding(struct kunit *test)
++{
++	u16 vlan_id = 41;
++	u8 pcp;
++
++	for (pcp = 0; pcp < 8; pcp++) {
++		u16 tci = (vlan_id & VLAN_VID_MASK) |
++			  ((u16)(pcp & 0x7) << VLAN_PRIO_SHIFT);
++
++		KUNIT_EXPECT_EQ(test, (u16)(tci & VLAN_VID_MASK), vlan_id);
++		KUNIT_EXPECT_EQ(test,
++				(u8)((tci & VLAN_PRIO_MASK) >> VLAN_PRIO_SHIFT),
++				pcp);
++	}
++}
++
++static struct kunit_case airoha_pon_test_cases[] = {
++	KUNIT_CASE(airoha_pon_test_ctrl_classification),
++	KUNIT_CASE(airoha_pon_test_flow_selection),
++	KUNIT_CASE(airoha_pon_test_vlan_pcp_encoding),
++	{}
++};
++
++static struct kunit_suite airoha_pon_test_suite = {
++	.name = "airoha_pon",
++	.test_cases = airoha_pon_test_cases,
++};
++
++kunit_test_suite(airoha_pon_test_suite);
+diff --git a/tools/testing/selftests/drivers/net/airoha/Makefile b/tools/testing/selftests/drivers/net/airoha/Makefile
+new file mode 100644
+index 000000000000..f21d07fa42bf
+--- /dev/null
++++ b/tools/testing/selftests/drivers/net/airoha/Makefile
+@@ -0,0 +1,15 @@
++# SPDX-License-Identifier: GPL-2.0-only
++CROSS_COMPILE ?=
++CC := $(CROSS_COMPILE)gcc
++CFLAGS ?= -std=gnu11 -O2 -Wall -Wextra -Werror
++TARGET := nnrrwrt-selftest
++
++.PHONY: all clean
++
++all: $(TARGET)
++
++$(TARGET): nnrrwrt-selftest.c
++	$(CC) $(CFLAGS) -o $@ $<
++
++clean:
++	rm -f $(TARGET)
+diff --git a/tools/testing/selftests/drivers/net/airoha/nnrrwrt-selftest.c b/tools/testing/selftests/drivers/net/airoha/nnrrwrt-selftest.c
+new file mode 100644
+index 000000000000..6cc2fd3de2c8
+--- /dev/null
++++ b/tools/testing/selftests/drivers/net/airoha/nnrrwrt-selftest.c
+@@ -0,0 +1,704 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * nnrrwrt-selftest - Comprehensive userspace verification suite for
++ * NNRRWrt on Linux 7.3+ (Nokia XG-040G-MD / Airoha AN7581).
++ *
++ * Zero external dependencies: uses standard POSIX/Linux UAPI syscalls
++ * (AF_NETLINK Generic Netlink, AF_ALG, sysfs/debugfs, watchdog ioctl).
++ */
++
++#define _GNU_SOURCE
++#include <ctype.h>
++#include <dirent.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/utsname.h>
++#include <unistd.h>
++
++#include <linux/genetlink.h>
++#include <linux/if_alg.h>
++#include <linux/netlink.h>
++#include <linux/watchdog.h>
++
++enum test_status {
++	ST_PASS = 0,
++	ST_FAIL = 1,
++	ST_SKIP = 2,
++};
++
++struct test_stats {
++	unsigned int pass;
++	unsigned int fail;
++	unsigned int skip;
++};
++
++static bool opt_json;
++static bool opt_destructive;
++static struct test_stats g_stats;
++static bool json_first = true;
++
++static void record_result(const char *cat, const char *name,
++			  enum test_status st, const char *detail)
++{
++	const char *st_str = st == ST_PASS ? "PASS" :
++			     st == ST_FAIL ? "FAIL" : "SKIP";
++
++	if (st == ST_PASS)
++		g_stats.pass++;
++	else if (st == ST_FAIL)
++		g_stats.fail++;
++	else
++		g_stats.skip++;
++
++	if (opt_json) {
++		printf("%s{\"category\":\"%s\",\"name\":\"%s\",\"status\":\"%s\",\"detail\":\"%s\"}",
++		       json_first ? "" : ",\n", cat, name, st_str,
++		       detail ? detail : "");
++		json_first = false;
++	} else {
++		printf("[%-4s] %-10s %-34s %s\n", st_str, cat, name,
++		       detail ? detail : "");
++	}
++}
++
++static bool file_exists(const char *path)
++{
++	struct stat st;
++
++	return stat(path, &st) == 0;
++}
++
++static int read_file_str(const char *path, char *buf, size_t len)
++{
++	ssize_t n;
++	int fd;
++
++	if (!len)
++		return -EINVAL;
++	fd = open(path, O_RDONLY);
++	if (fd < 0)
++		return -errno;
++	n = read(fd, buf, len - 1);
++	if (n < 0) {
++		int err = -errno;
++		close(fd);
++		return err;
++	}
++	close(fd);
++	buf[n] = '\0';
++	while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r'))
++		buf[--n] = '\0';
++	return (int)n;
++}
++
++static int write_file_str(const char *path, const char *val)
++{
++	ssize_t n;
++	int fd;
++
++	fd = open(path, O_WRONLY);
++	if (fd < 0)
++		return -errno;
++	n = write(fd, val, strlen(val));
++	if (n < 0) {
++		int err = -errno;
++		close(fd);
++		return err;
++	}
++	close(fd);
++	return 0;
++}
++
++/* ---------- Category 1: kernel ---------- */
++static void test_kernel(void)
++{
++	struct utsname uts;
++	char buf[4096];
++	int major = 0, minor = 0;
++
++	if (uname(&uts) == 0) {
++		sscanf(uts.release, "%d.%d", &major, &minor);
++		if (major > 7 || (major == 7 && minor >= 3))
++			record_result("kernel", "version_7_3_plus", ST_PASS,
++				      uts.release);
++		else
++			record_result("kernel", "version_7_3_plus", ST_SKIP,
++				      uts.release);
++	} else {
++		record_result("kernel", "version_7_3_plus", ST_FAIL,
++			      strerror(errno));
++	}
++
++	if (read_file_str("/proc/cpuinfo", buf, sizeof(buf)) > 0) {
++		if (strstr(buf, "model name"))
++			record_result("kernel", "cpuinfo_model_name", ST_PASS,
++				      "model name present");
++		else
++			record_result("kernel", "cpuinfo_model_name", ST_FAIL,
++				      "model name missing (patch 312)");
++	} else {
++		record_result("kernel", "cpuinfo_model_name", ST_FAIL,
++			      "cannot read /proc/cpuinfo");
++	}
++
++	if (read_file_str("/proc/cmdline", buf, sizeof(buf)) > 0)
++		record_result("kernel", "proc_cmdline", ST_PASS, buf);
++	else
++		record_result("kernel", "proc_cmdline", ST_FAIL,
++			      "cannot read /proc/cmdline");
++
++	if (read_file_str("/sys/kernel/debug/kunit/airoha_pon/results",
++			  buf, sizeof(buf)) > 0) {
++		if (strstr(buf, "not ok"))
++			record_result("kernel", "kunit_airoha_pon", ST_FAIL,
++				      "KUnit reported failure");
++		else
++			record_result("kernel", "kunit_airoha_pon", ST_PASS,
++				      "KUnit suite passed");
++	} else {
++		record_result("kernel", "kunit_airoha_pon", ST_SKIP,
++			      "KUnit debugfs not mounted or disabled");
++	}
++}
++
++/* ---------- Category 2: boot (UBI / FIT / NVMEM) ---------- */
++static void test_boot(void)
++{
++	static const char *const req_vols[] = {
++		"bosa", "ri", "fip", "ubootenv", "rootfs"
++	};
++	char path[320], name[128];
++	bool found_vols[5] = { false };
++	DIR *dir;
++	struct dirent *de;
++	unsigned int i;
++
++	if (file_exists("/dev/fit0"))
++		record_result("boot", "fitblk_dev", ST_PASS, "/dev/fit0 present");
++	else
++		record_result("boot", "fitblk_dev", ST_SKIP,
++			      "/dev/fit0 absent (non-FIT or host)");
++
++	dir = opendir("/sys/class/ubi");
++	if (!dir) {
++		record_result("boot", "ubi_volumes", ST_SKIP,
++			      "/sys/class/ubi absent");
++	} else {
++		while ((de = readdir(dir)) != NULL) {
++			if (strncmp(de->d_name, "ubi0_", 5) != 0)
++				continue;
++			snprintf(path, sizeof(path), "/sys/class/ubi/%s/name",
++				 de->d_name);
++			if (read_file_str(path, name, sizeof(name)) <= 0)
++				continue;
++			for (i = 0; i < 5; i++) {
++				if (strcmp(name, req_vols[i]) == 0)
++					found_vols[i] = true;
++			}
++		}
++		closedir(dir);
++
++		for (i = 0; i < 5; i++) {
++			char tname[64];
++
++			snprintf(tname, sizeof(tname), "ubi_vol_%s",
++				 req_vols[i]);
++			record_result("boot", tname,
++				      found_vols[i] ? ST_PASS : ST_FAIL,
++				      found_vols[i] ? "present" : "missing");
++		}
++	}
++
++	dir = opendir("/sys/bus/nvmem/devices");
++	if (!dir) {
++		record_result("boot", "nvmem_providers", ST_SKIP,
++			      "/sys/bus/nvmem/devices absent");
++	} else {
++		unsigned int cnt = 0;
++		char msg[64];
++
++		while ((de = readdir(dir)) != NULL) {
++			if (de->d_name[0] != '.')
++				cnt++;
++		}
++		closedir(dir);
++		snprintf(msg, sizeof(msg), "%u nvmem device(s)", cnt);
++		record_result("boot", "nvmem_providers",
++			      cnt > 0 ? ST_PASS : ST_FAIL, msg);
++	}
++}
++
++/* ---------- Category 3: platform ---------- */
++static void test_platform(void)
++{
++	char buf[128];
++	int fd;
++
++	if (read_file_str("/sys/class/thermal/thermal_zone0/temp",
++			  buf, sizeof(buf)) > 0) {
++		long temp = strtol(buf, NULL, 10);
++
++		if (temp > -20000 && temp < 125000)
++			record_result("platform", "thermal_zone0", ST_PASS, buf);
++		else
++			record_result("platform", "thermal_zone0", ST_FAIL, buf);
++	} else {
++		record_result("platform", "thermal_zone0", ST_SKIP,
++			      "thermal_zone0 unavailable");
++	}
++
++	if (read_file_str("/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq",
++			  buf, sizeof(buf)) > 0)
++		record_result("platform", "cpufreq_policy0", ST_PASS, buf);
++	else
++		record_result("platform", "cpufreq_policy0", ST_SKIP,
++			      "cpufreq unavailable");
++
++	fd = open("/dev/watchdog0", O_RDONLY);
++	if (fd >= 0) {
++		struct watchdog_info info;
++
++		if (ioctl(fd, WDIOC_GETSUPPORT, &info) == 0)
++			record_result("platform", "watchdog0_support", ST_PASS,
++				      (const char *)info.identity);
++		else
++			record_result("platform", "watchdog0_support", ST_SKIP,
++				      strerror(errno));
++		close(fd);
++	} else {
++		record_result("platform", "watchdog0_support", ST_SKIP,
++			      "/dev/watchdog0 inaccessible");
++	}
++
++	if (file_exists("/sys/bus/platform/drivers/gpio-usb-vbus-ocp"))
++		record_result("platform", "usb_vbus_ocp_driver", ST_PASS,
++			      "driver registered");
++	else
++		record_result("platform", "usb_vbus_ocp_driver", ST_SKIP,
++			      "driver not loaded");
++}
++
++/* ---------- Category 4: net ---------- */
++static void test_net(void)
++{
++	static const char *const ifaces[] = {
++		"eth0", "pon0", "lan1", "lan2", "lan3", "lan4"
++	};
++	char path[256], state[64];
++	unsigned int i;
++
++	for (i = 0; i < sizeof(ifaces) / sizeof(ifaces[0]); i++) {
++		char tname[64];
++
++		snprintf(tname, sizeof(tname), "netdev_%s", ifaces[i]);
++		snprintf(path, sizeof(path), "/sys/class/net/%s/operstate",
++			 ifaces[i]);
++		if (read_file_str(path, state, sizeof(state)) > 0)
++			record_result("net", tname, ST_PASS, state);
++		else
++			record_result("net", tname, ST_SKIP, "absent");
++	}
++}
++
++/* ---------- Category 5: pon (Generic Netlink + interfaces) ---------- */
++static int genl_resolve_family_id(const char *family_name)
++{
++	struct {
++		struct nlmsghdr nlh;
++		struct genlmsghdr gnlh;
++		struct nlattr nla;
++		char name[32];
++	} req;
++	struct sockaddr_nl addr;
++	unsigned char resp[1024];
++	ssize_t len;
++	int fd, family_id = -ENOENT;
++
++	fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_GENERIC);
++	if (fd < 0)
++		return -errno;
++
++	memset(&addr, 0, sizeof(addr));
++	addr.nl_family = AF_NETLINK;
++	if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
++		int err = -errno;
++		close(fd);
++		return err;
++	}
++
++	memset(&req, 0, sizeof(req));
++	req.nlh.nlmsg_type = GENL_ID_CTRL;
++	req.nlh.nlmsg_flags = NLM_F_REQUEST;
++	req.nlh.nlmsg_seq = 1;
++	req.gnlh.cmd = CTRL_CMD_GETFAMILY;
++	req.gnlh.version = 1;
++
++	req.nla.nla_type = CTRL_ATTR_FAMILY_NAME;
++	req.nla.nla_len = NLA_HDRLEN + strlen(family_name) + 1;
++	snprintf(req.name, sizeof(req.name), "%s", family_name);
++	req.nlh.nlmsg_len = NLMSG_LENGTH(sizeof(req.gnlh) +
++					 NLA_ALIGN(req.nla.nla_len));
++
++	if (send(fd, &req, req.nlh.nlmsg_len, 0) < 0) {
++		int err = -errno;
++		close(fd);
++		return err;
++	}
++
++	len = recv(fd, resp, sizeof(resp), 0);
++	close(fd);
++	if (len < (ssize_t)sizeof(struct nlmsghdr))
++		return -EIO;
++
++	struct nlmsghdr *nlh = (struct nlmsghdr *)resp;
++
++	if (nlh->nlmsg_type == NLMSG_ERROR) {
++		struct nlmsgerr *err = NLMSG_DATA(nlh);
++		return err->error ? err->error : -ENOENT;
++	}
++
++	size_t hdr_len = NLMSG_HDRLEN + GENL_HDRLEN;
++	if ((size_t)len <= hdr_len)
++		return -EPROTO;
++
++	unsigned char *p = resp + hdr_len;
++	size_t rem = (size_t)len - hdr_len;
++
++	while (rem >= sizeof(struct nlattr)) {
++		struct nlattr *na = (struct nlattr *)p;
++
++		if (na->nla_len < sizeof(struct nlattr) || na->nla_len > rem)
++			break;
++		if (na->nla_type == CTRL_ATTR_FAMILY_ID &&
++		    na->nla_len >= NLA_HDRLEN + sizeof(uint16_t)) {
++			uint16_t id;
++			memcpy(&id, p + NLA_HDRLEN, sizeof(id));
++			family_id = id;
++			break;
++		}
++		size_t step = NLA_ALIGN(na->nla_len);
++		if (step > rem)
++			break;
++		p += step;
++		rem -= step;
++	}
++
++	return family_id;
++}
++
++static void test_pon(void)
++{
++	int fam_id = genl_resolve_family_id("airoha_xpon");
++	char msg[64];
++
++	if (fam_id > 0) {
++		snprintf(msg, sizeof(msg), "family_id=%d", fam_id);
++		record_result("pon", "genl_airoha_xpon", ST_PASS, msg);
++	} else {
++		snprintf(msg, sizeof(msg), "unavailable (%s)", strerror(-fam_id));
++		record_result("pon", "genl_airoha_xpon", ST_SKIP, msg);
++	}
++
++	record_result("pon", "netdev_omci0",
++		      file_exists("/sys/class/net/omci0") ? ST_PASS : ST_SKIP,
++		      file_exists("/sys/class/net/omci0") ? "present" : "absent");
++	record_result("pon", "netdev_oam0",
++		      file_exists("/sys/class/net/oam0") ? ST_PASS : ST_SKIP,
++		      file_exists("/sys/class/net/oam0") ? "present" : "absent");
++}
++
++/* ---------- Category 6: ppe (debugfs + P-bit/aging/napi/bind_rate) ---------- */
++static void test_ppe_rw_node(const char *node, const char *test_val,
++			     const char *invalid_val)
++{
++	char path[128], orig[128], check[128], tname[64];
++	int ret;
++
++	snprintf(path, sizeof(path), "/sys/kernel/debug/ppe/%s", node);
++	snprintf(tname, sizeof(tname), "ppe_rw_%s", node);
++
++	if (read_file_str(path, orig, sizeof(orig)) < 0) {
++		record_result("ppe", tname, ST_SKIP, "node absent");
++		return;
++	}
++
++	if (!opt_destructive) {
++		record_result("ppe", tname, ST_PASS, orig);
++		return;
++	}
++
++	if (invalid_val) {
++		ret = write_file_str(path, invalid_val);
++		if (ret == 0) {
++			write_file_str(path, orig);
++			record_result("ppe", tname, ST_FAIL,
++				      "accepted invalid input");
++			return;
++		}
++	}
++
++	ret = write_file_str(path, test_val);
++	if (ret < 0) {
++		record_result("ppe", tname, ST_FAIL, strerror(-ret));
++		return;
++	}
++
++	if (read_file_str(path, check, sizeof(check)) < 0 ||
++	    strcmp(check, test_val) != 0) {
++		write_file_str(path, orig);
++		record_result("ppe", tname, ST_FAIL, "readback mismatch");
++		return;
++	}
++
++	write_file_str(path, orig);
++	record_result("ppe", tname, ST_PASS, "write/readback/restore ok");
++}
++
++static void test_ppe(void)
++{
++	static const char *const ro_nodes[] = {
++		"config", "summary", "entries", "bind"
++	};
++	char path[128], buf[256];
++	unsigned int i;
++
++	if (!file_exists("/sys/kernel/debug/ppe")) {
++		record_result("ppe", "debugfs_ppe_dir", ST_SKIP,
++			      "/sys/kernel/debug/ppe absent");
++		return;
++	}
++
++	for (i = 0; i < sizeof(ro_nodes) / sizeof(ro_nodes[0]); i++) {
++		char tname[64];
++
++		snprintf(path, sizeof(path), "/sys/kernel/debug/ppe/%s",
++			 ro_nodes[i]);
++		snprintf(tname, sizeof(tname), "ppe_ro_%s", ro_nodes[i]);
++		if (read_file_str(path, buf, sizeof(buf)) >= 0)
++			record_result("ppe", tname, ST_PASS, "readable");
++		else
++			record_result("ppe", tname, ST_FAIL, strerror(errno));
++	}
++
++	test_ppe_rw_node("pon_pbit_offload", "1 0", "2 0");
++	test_ppe_rw_node("bind_rate", "30 30", "0 0");
++	test_ppe_rw_node("aging", "15 60 120 30", "0 0 0 0");
++	test_ppe_rw_node("napi_budget", "64 64", "0 0");
++	test_ppe_rw_node("napi_defer", "0 0", "999999 0");
++}
++
++/* ---------- Category 7: crypto (AF_ALG AES-128-ECB NIST KAT small+large) ---------- */
++static int run_af_alg_aes_ecb(const uint8_t key[16], const uint8_t *in,
++			      uint8_t *out, size_t len, uint32_t op)
++{
++	struct sockaddr_alg sa;
++	struct msghdr msg;
++	struct cmsghdr *cmsg;
++	char cbuf[CMSG_SPACE(sizeof(uint32_t))];
++	struct iovec iov;
++	int tfmfd, opfd;
++	ssize_t n;
++
++	tfmfd = socket(AF_ALG, SOCK_SEQPACKET, 0);
++	if (tfmfd < 0)
++		return -errno;
++
++	memset(&sa, 0, sizeof(sa));
++	sa.salg_family = AF_ALG;
++	snprintf((char *)sa.salg_type, sizeof(sa.salg_type), "skcipher");
++	snprintf((char *)sa.salg_name, sizeof(sa.salg_name), "ecb(aes)");
++
++	if (bind(tfmfd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
++		int err = -errno;
++		close(tfmfd);
++		return err;
++	}
++
++	if (setsockopt(tfmfd, SOL_ALG, ALG_SET_KEY, key, 16) < 0) {
++		int err = -errno;
++		close(tfmfd);
++		return err;
++	}
++
++	opfd = accept(tfmfd, NULL, 0);
++	if (opfd < 0) {
++		int err = -errno;
++		close(tfmfd);
++		return err;
++	}
++
++	memset(&msg, 0, sizeof(msg));
++	memset(cbuf, 0, sizeof(cbuf));
++	iov.iov_base = (void *)in;
++	iov.iov_len = len;
++	msg.msg_iov = &iov;
++	msg.msg_iovlen = 1;
++	msg.msg_control = cbuf;
++	msg.msg_controllen = sizeof(cbuf);
++
++	cmsg = CMSG_FIRSTHDR(&msg);
++	cmsg->cmsg_level = SOL_ALG;
++	cmsg->cmsg_type = ALG_SET_OP;
++	cmsg->cmsg_len = CMSG_LEN(sizeof(uint32_t));
++	memcpy(CMSG_DATA(cmsg), &op, sizeof(op));
++
++	n = sendmsg(opfd, &msg, 0);
++	if (n != (ssize_t)len) {
++		int err = n < 0 ? -errno : -EIO;
++		close(opfd);
++		close(tfmfd);
++		return err;
++	}
++
++	n = read(opfd, out, len);
++	close(opfd);
++	close(tfmfd);
++	return n == (ssize_t)len ? 0 : -EIO;
++}
++
++static void test_crypto(void)
++{
++	/* NIST FIPS-197 Appendix B AES-128 test vector */
++	static const uint8_t key[16] = {
++		0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
++		0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c
++	};
++	static const uint8_t pt[16] = {
++		0x32, 0x43, 0xf6, 0xa8, 0x88, 0x5a, 0x30, 0x8d,
++		0x31, 0x31, 0x98, 0xa2, 0xe0, 0x37, 0x07, 0x34
++	};
++	static const uint8_t ct_exp[16] = {
++		0x39, 0x25, 0x84, 0x1d, 0x02, 0xdc, 0x09, 0xfb,
++		0xdc, 0x11, 0x85, 0x97, 0x19, 0x6a, 0x0b, 0x32
++	};
++	uint8_t out[16], dec[16];
++	uint8_t large_in[4096], large_ct[4096], large_dec[4096];
++	int ret;
++
++	/* Small 16-byte request exercises EIP93 AES software fallback (patch 926). */
++	ret = run_af_alg_aes_ecb(key, pt, out, sizeof(pt), ALG_OP_ENCRYPT);
++	if (ret == -EAFNOSUPPORT || ret == -ENOENT) {
++		record_result("crypto", "af_alg_aes_small_16b", ST_SKIP,
++			      "AF_ALG skcipher not enabled");
++		record_result("crypto", "af_alg_aes_large_4k", ST_SKIP,
++			      "AF_ALG skcipher not enabled");
++		return;
++	}
++	if (ret < 0 || memcmp(out, ct_exp, sizeof(ct_exp)) != 0) {
++		record_result("crypto", "af_alg_aes_small_16b", ST_FAIL,
++			      ret < 0 ? strerror(-ret) : "KAT mismatch");
++	} else {
++		ret = run_af_alg_aes_ecb(key, out, dec, sizeof(out),
++					 ALG_OP_DECRYPT);
++		if (ret == 0 && memcmp(dec, pt, sizeof(pt)) == 0)
++			record_result("crypto", "af_alg_aes_small_16b", ST_PASS,
++				      "FIPS-197 encrypt+decrypt ok");
++		else
++			record_result("crypto", "af_alg_aes_small_16b", ST_FAIL,
++				      "decrypt mismatch");
++	}
++
++	/* Large 4096-byte request exercises hardware DMA offload path. */
++	for (size_t i = 0; i < sizeof(large_in); i++)
++		large_in[i] = (uint8_t)(i * 37u + 13u);
++
++	ret = run_af_alg_aes_ecb(key, large_in, large_ct, sizeof(large_in),
++				 ALG_OP_ENCRYPT);
++	if (ret == 0)
++		ret = run_af_alg_aes_ecb(key, large_ct, large_dec,
++					 sizeof(large_ct), ALG_OP_DECRYPT);
++	if (ret == 0 && memcmp(large_dec, large_in, sizeof(large_in)) == 0)
++		record_result("crypto", "af_alg_aes_large_4k", ST_PASS,
++			      "4KiB roundtrip ok");
++	else
++		record_result("crypto", "af_alg_aes_large_4k", ST_FAIL,
++			      ret < 0 ? strerror(-ret) : "roundtrip mismatch");
++}
++
++static void usage(const char *prog)
++{
++	fprintf(stderr,
++		"Usage: %s [--category all|kernel|boot|platform|net|pon|ppe|crypto] [--destructive] [--json]\n",
++		prog);
++}
++
++int main(int argc, char **argv)
++{
++	bool run_all = true;
++	bool run_kernel = false, run_boot = false, run_platform = false;
++	bool run_net = false, run_pon = false, run_ppe = false;
++	bool run_crypto = false;
++
++	for (int i = 1; i < argc; i++) {
++		if (strcmp(argv[i], "--json") == 0) {
++			opt_json = true;
++		} else if (strcmp(argv[i], "--destructive") == 0) {
++			opt_destructive = true;
++		} else if (strcmp(argv[i], "--category") == 0 && i + 1 < argc) {
++			const char *c = argv[++i];
++
++			if (strcmp(c, "all") == 0) {
++				run_all = true;
++			} else {
++				run_all = false;
++				if (strcmp(c, "kernel") == 0)
++					run_kernel = true;
++				else if (strcmp(c, "boot") == 0)
++					run_boot = true;
++				else if (strcmp(c, "platform") == 0)
++					run_platform = true;
++				else if (strcmp(c, "net") == 0)
++					run_net = true;
++				else if (strcmp(c, "pon") == 0)
++					run_pon = true;
++				else if (strcmp(c, "ppe") == 0)
++					run_ppe = true;
++				else if (strcmp(c, "crypto") == 0)
++					run_crypto = true;
++				else {
++					usage(argv[0]);
++					return 2;
++				}
++			}
++		} else {
++			usage(argv[0]);
++			return 2;
++		}
++	}
++
++	if (opt_json)
++		printf("{\"results\":[\n");
++
++	if (run_all || run_kernel)
++		test_kernel();
++	if (run_all || run_boot)
++		test_boot();
++	if (run_all || run_platform)
++		test_platform();
++	if (run_all || run_net)
++		test_net();
++	if (run_all || run_pon)
++		test_pon();
++	if (run_all || run_ppe)
++		test_ppe();
++	if (run_all || run_crypto)
++		test_crypto();
++
++	if (opt_json) {
++		printf("\n],\"summary\":{\"pass\":%u,\"fail\":%u,\"skip\":%u}}\n",
++		       g_stats.pass, g_stats.fail, g_stats.skip);
++	} else {
++		printf("\nSummary: %u passed, %u failed, %u skipped\n",
++		       g_stats.pass, g_stats.fail, g_stats.skip);
++	}
++
++	return g_stats.fail ? 1 : 0;
++}

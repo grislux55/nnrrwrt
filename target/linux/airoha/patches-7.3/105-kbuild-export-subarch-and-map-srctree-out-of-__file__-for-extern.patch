@@ -1,0 +1,31 @@
+From 2292dea7c90bfad622a943ac1e8e0d1bcb7e8d64 Mon Sep 17 00:00:00 2001
+From: grislux55 <jebchou.hg@gmail.com>
+Date: Sat, 12 Dec 2026 01:35:14 +0800
+Subject: [PATCH] kbuild: export SUBARCH and map srctree out of __FILE__ for external modules
+---
+
+diff --git a/Makefile b/Makefile
+index 40a62553dd8a..744b7e9adc8f 100644
+--- a/Makefile
++++ b/Makefile
+@@ -645,7 +645,7 @@ export RUSTC_BOOTSTRAP := 1
+ # Allows finding `.clippy.toml` in out-of-srctree builds.
+ export CLIPPY_CONF_DIR := $(srctree)
+ 
+-export ARCH SRCARCH CONFIG_SHELL BASH HOSTCC KBUILD_HOSTCFLAGS CROSS_COMPILE LD CC HOSTPKG_CONFIG
++export ARCH SRCARCH SUBARCH CONFIG_SHELL BASH HOSTCC KBUILD_HOSTCFLAGS CROSS_COMPILE LD CC HOSTPKG_CONFIG
+ export RUSTC RUSTDOC RUSTFMT RUSTC_OR_CLIPPY_QUIET RUSTC_OR_CLIPPY BINDGEN LLVM_LINK
+ export HOSTRUSTC KBUILD_HOSTRUSTFLAGS
+ export CPP AR NM STRIP OBJCOPY OBJDUMP READELF PAHOLE RESOLVE_BTFIDS LEX YACC AWK INSTALLKERNEL
+@@ -1199,6 +1199,11 @@ endif
+ export CFLAGS_GCOV
+ 
+ # change __FILE__ to the relative path to the source directory
++ifdef KBUILD_EXTMOD
++# External modules include the kernel headers by their absolute path. Map
++# them first, so that the map of the module directory below takes precedence.
++KBUILD_CPPFLAGS += -fmacro-prefix-map=$(abs_srctree)/=
++endif
+ ifdef building_out_of_srctree
+ KBUILD_CPPFLAGS += -fmacro-prefix-map=$(srcroot)/=
+ ifeq ($(call rustc-option-yn, --remap-path-scope=macro),y)

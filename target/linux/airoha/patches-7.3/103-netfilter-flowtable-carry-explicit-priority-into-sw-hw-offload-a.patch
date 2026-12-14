@@ -1,0 +1,126 @@
+From 6ad5f2f4d85a1a4504829c86adb6e7b91629a6c4 Mon Sep 17 00:00:00 2001
+From: grislux55 <jebchou.hg@gmail.com>
+Date: Sat, 12 Dec 2026 01:34:11 +0800
+Subject: [PATCH] netfilter: flowtable: carry explicit priority into sw/hw offload and support 802.1ad egress QoS
+---
+
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/airoha/airoha_ppe.c
+index 9d599891524d..b0c6a223798a 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -1750,6 +1750,7 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 		case FLOW_ACTION_REDIRECT:
+ 			odev = act->dev;
+ 			break;
++		case FLOW_ACTION_PRIORITY:
+ 		case FLOW_ACTION_CSUM:
+ 			break;
+ 		case FLOW_ACTION_VLAN_PUSH:
+diff --git a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c b/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
+index 99b28aaa7cc4..4ee99e8e4a34 100644
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
+@@ -378,6 +378,7 @@ mtk_flow_offload_replace(struct mtk_eth *eth, struct flow_cls_offload *f,
+ 		case FLOW_ACTION_REDIRECT:
+ 			odev = act->dev;
+ 			break;
++		case FLOW_ACTION_PRIORITY:
+ 		case FLOW_ACTION_CSUM:
+ 			break;
+ 		case FLOW_ACTION_VLAN_PUSH:
+diff --git a/net/netfilter/nf_flow_table_ip.c b/net/netfilter/nf_flow_table_ip.c
+index b8a0de5e2d36..6fd676469a2e 100644
+--- a/net/netfilter/nf_flow_table_ip.c
++++ b/net/netfilter/nf_flow_table_ip.c
+@@ -518,6 +518,12 @@ static int nf_flow_offload_forward(struct nf_flowtable_ctx *ctx,
+ 	ip_decrease_ttl(iph);
+ 	skb_clear_tstamp(skb);
+ 
++	/* As ip_forward() does for the packets the flow did not take. */
++	if (flow->priority[tuplehash->tuple.dir])
++		skb->priority = flow->priority[tuplehash->tuple.dir];
++	else if (READ_ONCE(dev_net(skb->dev)->ipv4.sysctl_ip_fwd_update_priority))
++		skb->priority = rt_tos2priority(iph->tos);
++
+ 	if (flow_table->flags & NF_FLOWTABLE_COUNTER)
+ 		nf_ct_acct_update(flow->ct, tuplehash->tuple.dir, skb->len);
+ 
+@@ -1121,6 +1127,9 @@ static int nf_flow_offload_ipv6_forward(struct nf_flowtable_ctx *ctx,
+ 	ip6h->hop_limit--;
+ 	skb_clear_tstamp(skb);
+ 
++	if (flow->priority[tuplehash->tuple.dir])
++		skb->priority = flow->priority[tuplehash->tuple.dir];
++
+ 	if (flow_table->flags & NF_FLOWTABLE_COUNTER)
+ 		nf_ct_acct_update(flow->ct, tuplehash->tuple.dir, skb->len);
+ 
+diff --git a/net/netfilter/nf_flow_table_offload.c b/net/netfilter/nf_flow_table_offload.c
+index 5d6557224980..3155d53919a2 100644
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -710,6 +710,17 @@ nf_flow_rule_route_common(struct net *net, const struct flow_offload *flow,
+ 	    flow_offload_eth_dst(net, flow, dir, flow_rule) < 0)
+ 		return -1;
+ 
++	if (flow->priority[dir]) {
++		struct flow_action_entry *entry;
++
++		entry = flow_action_entry_next(flow_rule);
++		if (!entry)
++			return -1;
++
++		entry->id = FLOW_ACTION_PRIORITY;
++		entry->priority = flow->priority[dir];
++	}
++
+ 	tuple = &flow->tuplehash[dir].tuple;
+ 
+ 	for (i = 0; i < tuple->encap_num; i++) {
+@@ -743,7 +754,8 @@ nf_flow_rule_route_common(struct net *net, const struct flow_offload *flow,
+ 			entry->id = FLOW_ACTION_PPPOE_PUSH;
+ 			entry->pppoe.sid = other_tuple->encap[i].id;
+ 			break;
+-		case htons(ETH_P_8021Q): {
++		case htons(ETH_P_8021Q):
++		case htons(ETH_P_8021AD): {
+ 			struct net_device *vdev;
+ 			u32 skprio = 0;
+ 
+diff --git a/net/netfilter/nft_flow_offload.c b/net/netfilter/nft_flow_offload.c
+index 6b0d169df495..22dfbcc8b060 100644
+--- a/net/netfilter/nft_flow_offload.c
++++ b/net/netfilter/nft_flow_offload.c
+@@ -60,6 +60,23 @@ static bool nft_flow_offload_skip(struct sk_buff *skb, int family)
+ 	return false;
+ }
+ 
++/* The priority a rule set before "flow add". IPv4 forwarding gives every
++ * packet one derived from its TOS unless ip_forward_update_priority is off:
++ * that one is not the flow's but each packet's, so the fast path derives it
++ * per packet again, and hardware classifies on the DSCP itself.
++ */
++static u32 nft_flow_offload_priority(const struct nft_pktinfo *pkt)
++{
++	const struct sk_buff *skb = pkt->skb;
++
++	if (nft_pf(pkt) == NFPROTO_IPV4 &&
++	    READ_ONCE(nft_net(pkt)->ipv4.sysctl_ip_fwd_update_priority) &&
++	    skb->priority == rt_tos2priority(ip_hdr(skb)->tos))
++		return 0;
++
++	return skb->priority;
++}
++
+ static void flow_offload_ct_tcp(struct nf_conn *ct)
+ {
+ 	/* conntrack will not see all packets, disable tcp window validation. */
+@@ -139,7 +156,7 @@ static void nft_flow_offload_eval(const struct nft_expr *expr,
+ 	if (tcph)
+ 		flow_offload_ct_tcp(ct);
+ 
+-	flow->priority[dir] = pkt->skb->priority;
++	flow->priority[dir] = nft_flow_offload_priority(pkt);
+ 	nft_flow_set_dscp(pkt, flow, dir);
+ 	nft_flow_set_dscp(pkt, flow, !dir);
+ 

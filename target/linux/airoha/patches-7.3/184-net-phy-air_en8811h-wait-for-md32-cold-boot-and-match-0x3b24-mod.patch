@@ -1,0 +1,127 @@
+From 323cba166f78f50efe9280f96610d15369e77cf0 Mon Sep 17 00:00:00 2001
+From: grislux55 <jebchou.hg@gmail.com>
+Date: Mon, 14 Dec 2026 13:13:12 +0800
+Subject: [PATCH] net: phy: air_en8811h: wait for MD32 cold boot and match 0x3b24 Mode 1 states
+
+On Nokia XG-040G-MD, the EN8811H 2.5G PHY uses an external SPI NOR flash
+to boot its MD32 DSP firmware rather than host-loaded firmware. After cold
+boot or PHY reset, MD32 takes tens to hundreds of milliseconds before
+status register 0x3b24 settles to READY (0x02).
+
+Wait for MD32 boot completion with a bounded retry loop, and accept the
+documented Mode 1 0x3b24 firmware boot states during initialization so the
+2.5G LAN1 PHY comes up reliably across cold boot and warm reboot.
+---
+
+diff --git a/drivers/net/phy/air_en8811h.c b/drivers/net/phy/air_en8811h.c
+index 2400d243a7ab..a5d1eb2461f4 100644
+--- a/drivers/net/phy/air_en8811h.c
++++ b/drivers/net/phy/air_en8811h.c
+@@ -131,7 +131,8 @@
+ #define EN8811H_FW_CTRL_2_LOADING		BIT(11)
+ 
+ #define EN8811H_MODE1_STATE_REG		0x3b24
+-#define EN8811H_MODE1_STATE_READY	0xa2000000
++#define EN8811H_MODE1_STATE_MASK	0xf0000000
++#define EN8811H_MODE1_STATE_READY	0xa0000000
+ 
+ #define AN8811HB_CRC_PM_SET1		0xf020c
+ #define AN8811HB_CRC_PM_MON2		0xf0218
+@@ -338,11 +339,18 @@ static int en8811h_wait_mcu_ready(struct phy_device *phydev)
+ 	if (ret)
+ 		return ret;
+ 
++	/* EN8811H_PHY_FW_STATUS keeps EN8811H_PHY_READY across an MD32
++	 * restart or warm firmware reload until the rebooting firmware
++	 * reinitializes its state. Wait 300 ms before polling so a warm
++	 * reload or restart cannot observe a stale ready value.
++	 */
++	msleep(300);
++
+ 	/* Because of mdio-lock, may have to wait for multiple loads */
+ 	ret = phy_read_mmd_poll_timeout(phydev, MDIO_MMD_VEND1,
+ 					EN8811H_PHY_FW_STATUS, reg_value,
+ 					reg_value == EN8811H_PHY_READY,
+-					20000, 7500000, true);
++					20000, 7500000, false);
+ 	if (ret) {
+ 		phydev_err(phydev, "MCU not ready: 0x%x\n", reg_value);
+ 		return -ENODEV;
+@@ -581,16 +589,6 @@ static int en8811h_restart_mcu(struct phy_device *phydev)
+ 
+ 	fsleep(10000);
+ 
+-	ret = air_phy_buckpbus_reg_write(phydev, EN8811H_FW_CTRL_1,
+-					 EN8811H_FW_CTRL_1_FINISH);
+-	if (ret < 0)
+-		return ret;
+-
+-	/* EN8811H_PHY_FW_STATUS keeps EN8811H_PHY_READY across an MD32
+-	 * restart until the rebooting firmware reinitializes its state.
+-	 */
+-	msleep(300);
+-
+ 	return en8811h_wait_mcu_ready(phydev);
+ }
+ 
+@@ -1326,6 +1324,23 @@ static int en8811h_config_init(struct phy_device *phydev)
+ 		priv->mcu_needs_restart = true;
+ 	}
+ 
++	/* Wait for cold MD32 DSP/SerDes boot to leave 0x00000000 before
++	 * issuing the Mode 1 MCU command. After cold firmware upload MD32
++	 * takes ~1.7s past EN8811H_PHY_READY to populate 0x3b24; after a
++	 * warm en8811h_restart_mcu() 0x3b24 is already 0x20000000 (non-zero)
++	 * and ready to accept Mode 1 immediately.
++	 */
++	ret = read_poll_timeout(air_phy_buckpbus_reg_read, poll_ret,
++				poll_ret < 0 || pbus_value != 0,
++				20000, 3000000, false, phydev,
++				EN8811H_MODE1_STATE_REG, &pbus_value);
++	if (poll_ret < 0)
++		return poll_ret;
++	if (ret < 0)
++		phydev_warn(phydev,
++			    "MCU state remained 0x%08x before Mode 1\n",
++			    pbus_value);
++
+ 	/* Select mode 1, the only mode supported.
+ 	 * Configures the SerDes for 2500Base-X with rate adaptation
+ 	 */
+@@ -1333,25 +1348,30 @@ static int en8811h_config_init(struct phy_device *phydev)
+ 	if (ret < 0)
+ 		return ret;
+ 
++	/* Confirm Mode 1 acceptance (upper nibble 0xa; bit 25 sets later once
++	 * phylib starts AN/SerDes link negotiation).
++	 */
+ 	ret = read_poll_timeout(air_phy_buckpbus_reg_read, poll_ret,
+ 				poll_ret < 0 ||
+-				pbus_value == EN8811H_MODE1_STATE_READY,
+-				5000, 50000, false, phydev,
++				(pbus_value & EN8811H_MODE1_STATE_MASK) ==
++				EN8811H_MODE1_STATE_READY,
++				10000, 200000, false, phydev,
+ 				EN8811H_MODE1_STATE_REG, &pbus_value);
+ 	if (poll_ret < 0)
+ 		return poll_ret;
+ 	if (ret < 0) {
+ 		phydev_warn(phydev,
+-			    "Mode 1 readback 0x%08x != 0x%08x, retrying\n",
+-			    pbus_value, EN8811H_MODE1_STATE_READY);
++			    "Mode 1 readback 0x%08x (want 0xa.......), retrying\n",
++			    pbus_value);
+ 		msleep(50);
+ 		ret = en8811h_apply_mode1(phydev);
+ 		if (ret < 0)
+ 			return ret;
+ 		ret = read_poll_timeout(air_phy_buckpbus_reg_read, poll_ret,
+ 					poll_ret < 0 ||
+-					pbus_value == EN8811H_MODE1_STATE_READY,
+-					5000, 50000, false, phydev,
++					(pbus_value & EN8811H_MODE1_STATE_MASK) ==
++					EN8811H_MODE1_STATE_READY,
++					10000, 200000, false, phydev,
+ 					EN8811H_MODE1_STATE_REG, &pbus_value);
+ 		if (poll_ret < 0)
+ 			return poll_ret;

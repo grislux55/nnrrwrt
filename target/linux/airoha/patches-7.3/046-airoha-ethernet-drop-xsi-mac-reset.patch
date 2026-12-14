@@ -1,0 +1,32 @@
+From 83f89dec9f8abb74df5852162545def426745b01 Mon Sep 17 00:00:00 2001
+From: Christian Marangi <ansuelsmth@gmail.com>
+Date: Wed, 29 Jan 2025 14:47:41 +0100
+Subject: [PATCH] airoha: ethernet: drop xsi-mac reset
+
+In preparation for support for Ethernet and PON PCS, drop the xsi-mac
+reset from airoha_eth. This reset is related to the Ethernet PCS and
+should be handled in the dedicated driver.
+
+Signed-off-by: Christian Marangi <ansuelsmth@gmail.com>
+---
+
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
+index 7f193d472f6d..6cc479628c61 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -3779,7 +3779,6 @@ static void airoha_remove(struct platform_device *pdev)
+ }
+ 
+ static const char * const en7581_xsi_rsts_names[] = {
+-	"xsi-mac",
+ 	"hsi0-mac",
+ 	"hsi1-mac",
+ 	"hsi-mac",
+@@ -3866,7 +3865,6 @@ static int airoha_en7581_get_dev_from_sport(struct airoha_qdma_desc *desc,
+ }
+ 
+ static const char * const an7583_xsi_rsts_names[] = {
+-	"xsi-mac",
+ 	"hsi0-mac",
+ 	"hsi1-mac",
+ 	"xfp-mac",

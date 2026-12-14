@@ -1,0 +1,339 @@
+From dcd5d7834fed9cdd95e736e24547c070d3322661 Mon Sep 17 00:00:00 2001
+From: grislux55 <jebchou.hg@gmail.com>
+Date: Fri, 11 Dec 2026 19:12:58 +0800
+Subject: [PATCH] net: airoha: add persistent PPE bind_rate and summary debugfs
+
+Expose writable /sys/kernel/debug/ppe/bind_rate and module parameters
+for the L2B/L3 PPE bind-rate thresholds, applying them inside
+airoha_ppe_hw_init() so lazy offload setup does not reset configured
+values to 0x1e. Add a software-indexed ppe/summary debugfs view backed
+by eth->flow_table so telemetry avoids scanning 16K SRAM FOE slots
+under ppe_lock.
+
+Signed-off-by: grislux55 <jebchou.hg@gmail.com>
+---
+
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.h b/drivers/net/ethernet/airoha/airoha_eth.h
+index f51c7222ab4f..303db2a33acc 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -876,7 +876,23 @@ void airoha_eth_get_napi_defer(struct airoha_eth *eth,
+ void airoha_eth_set_napi_defer(struct airoha_eth *eth,
+ 			       unsigned long timeout_ns,
+ 			       unsigned int defer_irqs);
++struct airoha_ppe_flow_summary {
++	u32 total;
++	u32 bind;
++	u32 unbind;
++	u32 fin;
++	u32 l2b;
++	u32 ipv4;
++	u32 ipv6;
++	bool hw_init;
++};
++
+ void airoha_ppe_get_aging(struct airoha_ppe *ppe, u16 *non_l4, u16 *udp,
+ 			  u16 *tcp, u16 *tcp_fin);
+ void airoha_ppe_set_aging(struct airoha_ppe *ppe, u16 non_l4, u16 udp,
+ 			  u16 tcp, u16 tcp_fin);
++void airoha_ppe_get_bind_rate(struct airoha_ppe *ppe, int index,
++			      u16 *l2b, u16 *l3);
++void airoha_ppe_set_bind_rate(struct airoha_ppe *ppe, u16 l2b, u16 l3);
++void airoha_ppe_get_flow_summary(struct airoha_ppe *ppe,
++				 struct airoha_ppe_flow_summary *sum);
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/airoha/airoha_ppe.c
+index e51a5ecc3c50..f2c79a2fb1a9 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -41,6 +41,16 @@ module_param(ppe_age_tcp_fin, uint, 0444);
+ MODULE_PARM_DESC(ppe_age_tcp_fin,
+ 		 "PPE TCP FIN entry aging delta in seconds");
+ 
++static unsigned int ppe_bind_rate_l2b = 0x1e;
++module_param(ppe_bind_rate_l2b, uint, 0444);
++MODULE_PARM_DESC(ppe_bind_rate_l2b,
++		 "PPE L2 bridge bind rate threshold in packets per second");
++
++static unsigned int ppe_bind_rate_l3 = 0x1e;
++module_param(ppe_bind_rate_l3, uint, 0444);
++MODULE_PARM_DESC(ppe_bind_rate_l3,
++		 "PPE L3 bind rate threshold in packets per second");
++
+ static const struct rhashtable_params airoha_flow_table_params = {
+ 	.head_offset = offsetof(struct airoha_flow_table_entry, node),
+ 	.key_offset = offsetof(struct airoha_flow_table_entry, cookie),
+@@ -200,11 +210,58 @@ void airoha_ppe_set_aging(struct airoha_ppe *ppe, u16 non_l4, u16 udp,
+ 		airoha_ppe_program_aging(eth, i, non_l4, udp, tcp, tcp_fin);
+ }
+ 
++static void airoha_ppe_program_bind_rate(struct airoha_eth *eth, int index,
++					 u16 l2b, u16 l3)
++{
++	airoha_fe_rmw(eth, REG_PPE_BIND_RATE(index),
++		      PPE_BIND_RATE_L2B_BIND_MASK | PPE_BIND_RATE_BIND_MASK,
++		      FIELD_PREP(PPE_BIND_RATE_L2B_BIND_MASK, l2b) |
++		      FIELD_PREP(PPE_BIND_RATE_BIND_MASK, l3));
++}
++
++void airoha_ppe_get_bind_rate(struct airoha_ppe *ppe, int index,
++			      u16 *l2b, u16 *l3)
++{
++	struct airoha_eth *eth = ppe->eth;
++	u32 rate;
++
++	if (!rcu_access_pointer(eth->npu)) {
++		*l2b = clamp_t(unsigned int, READ_ONCE(ppe_bind_rate_l2b),
++			       1, 0xffff);
++		*l3 = clamp_t(unsigned int, READ_ONCE(ppe_bind_rate_l3),
++			      1, 0xffff);
++		return;
++	}
++
++	rate = airoha_fe_rr(eth, REG_PPE_BIND_RATE(index));
++	*l2b = FIELD_GET(PPE_BIND_RATE_L2B_BIND_MASK, rate);
++	*l3 = FIELD_GET(PPE_BIND_RATE_BIND_MASK, rate);
++}
++
++void airoha_ppe_set_bind_rate(struct airoha_ppe *ppe, u16 l2b, u16 l3)
++{
++	struct airoha_eth *eth = ppe->eth;
++	int i;
++
++	l2b = max_t(u16, l2b, 1);
++	l3 = max_t(u16, l3, 1);
++
++	WRITE_ONCE(ppe_bind_rate_l2b, l2b);
++	WRITE_ONCE(ppe_bind_rate_l3, l3);
++
++	for (i = 0; i < eth->soc->num_ppe; i++)
++		airoha_ppe_program_bind_rate(eth, i, l2b, l3);
++}
++
+ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
+ {
+ 	u32 sram_ppe_num_data_entries = PPE_SRAM_NUM_ENTRIES, sram_num_entries;
+ 	u32 sram_tb_size, dram_num_entries;
+ 	struct airoha_eth *eth = ppe->eth;
++	u16 bind_l2b = clamp_t(unsigned int, READ_ONCE(ppe_bind_rate_l2b),
++			       1, 0xffff);
++	u16 bind_l3 = clamp_t(unsigned int, READ_ONCE(ppe_bind_rate_l3),
++			      1, 0xffff);
+ 	u16 non_l4 = clamp_t(unsigned int, READ_ONCE(ppe_age_non_l4),
+ 			     1, 0x7fff);
+ 	u16 udp = clamp_t(unsigned int, READ_ONCE(ppe_age_udp), 1, 0x7fff);
+@@ -255,11 +312,7 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
+ 			      FIELD_PREP(PPE_DRAM_TB_NUM_ENTRY_MASK,
+ 					 dram_num_entries));
+ 
+-		airoha_fe_rmw(eth, REG_PPE_BIND_RATE(i),
+-			      PPE_BIND_RATE_L2B_BIND_MASK |
+-			      PPE_BIND_RATE_BIND_MASK,
+-			      FIELD_PREP(PPE_BIND_RATE_L2B_BIND_MASK, 0x1e) |
+-			      FIELD_PREP(PPE_BIND_RATE_BIND_MASK, 0x1e));
++		airoha_ppe_program_bind_rate(eth, i, bind_l2b, bind_l3);
+ 
+ 		airoha_fe_wr(eth, REG_PPE_HASH_SEED(i), PPE_HASH_SEED);
+ 		airoha_fe_clear(eth, REG_PPE_PPE_FLOW_CFG(i),
+@@ -1069,6 +1122,82 @@ void airoha_ppe_remove_egress_flows(struct airoha_gdm_dev *dev)
+ 	}
+ }
+ 
++void airoha_ppe_get_flow_summary(struct airoha_ppe *ppe,
++				 struct airoha_ppe_flow_summary *sum)
++{
++	struct airoha_eth *eth = ppe->eth;
++	struct airoha_flow_table_entry *e;
++	struct rhashtable_iter iter;
++
++	memset(sum, 0, sizeof(*sum));
++	sum->hw_init = !!rcu_access_pointer(eth->npu);
++
++	mutex_lock(&flow_offload_mutex);
++	rhashtable_walk_enter(&eth->flow_table, &iter);
++	rhashtable_walk_start(&iter);
++	while ((e = rhashtable_walk_next(&iter))) {
++		u32 ib1, pkt_type, state;
++		u16 hash;
++
++		if (IS_ERR(e))
++			continue;
++
++		if (READ_ONCE(e->type) == FLOW_TYPE_L2) {
++			struct airoha_flow_table_entry *sub;
++			bool has_sub = false;
++
++			spin_lock_bh(&ppe_lock);
++			hlist_for_each_entry(sub, &e->l2_flows,
++					     l2_subflow_node) {
++				has_sub = true;
++				sum->total++;
++				sum->l2b++;
++				if (READ_ONCE(sub->hash) != 0xffff)
++					sum->bind++;
++				else
++					sum->unbind++;
++			}
++			spin_unlock_bh(&ppe_lock);
++
++			if (!has_sub) {
++				sum->total++;
++				sum->l2b++;
++				sum->unbind++;
++			}
++			continue;
++		}
++
++		sum->total++;
++		spin_lock_bh(&ppe_lock);
++		ib1 = e->data.ib1;
++		hash = e->hash;
++		spin_unlock_bh(&ppe_lock);
++
++		pkt_type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, ib1);
++		if (pkt_type == PPE_PKT_TYPE_BRIDGE)
++			sum->l2b++;
++		else if (pkt_type >= PPE_PKT_TYPE_IPV6_ROUTE_3T)
++			sum->ipv6++;
++		else
++			sum->ipv4++;
++
++		if (hash == 0xffff) {
++			sum->unbind++;
++		} else {
++			state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, ib1);
++			if (state == AIROHA_FOE_STATE_FIN)
++				sum->fin++;
++			else if (state == AIROHA_FOE_STATE_BIND)
++				sum->bind++;
++			else
++				sum->unbind++;
++		}
++	}
++	rhashtable_walk_stop(&iter);
++	rhashtable_walk_exit(&iter);
++	mutex_unlock(&flow_offload_mutex);
++}
++
+ static int
+ airoha_ppe_foe_commit_subflow_entry(struct airoha_ppe *ppe,
+ 				    struct airoha_flow_table_entry *e,
+@@ -1087,6 +1216,7 @@ airoha_ppe_foe_commit_subflow_entry(struct airoha_ppe *ppe,
+ 	if (!f)
+ 		return -ENOMEM;
+ 
++
+ 	hlist_add_head(&f->l2_subflow_node, &e->l2_flows);
+ 	f->type = FLOW_TYPE_L2_SUBFLOW;
+ 	f->hash = hash;
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+index 39ea604a65cb..854b50040dda 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+@@ -222,6 +222,107 @@ static int airoha_ppe_debugfs_config_show(struct seq_file *m, void *private)
+ }
+ DEFINE_SHOW_ATTRIBUTE(airoha_ppe_debugfs_config);
+ 
++static int airoha_ppe_debugfs_summary_show(struct seq_file *m, void *private)
++{
++	struct airoha_ppe *ppe = m->private;
++	struct airoha_ppe_flow_summary sum;
++
++	airoha_ppe_get_flow_summary(ppe, &sum);
++	seq_printf(m,
++		   "total=%u bind=%u unbind=%u fin=%u l2b=%u ipv4=%u ipv6=%u hw_init=%u\n",
++		   sum.total, sum.bind, sum.unbind, sum.fin,
++		   sum.l2b, sum.ipv4, sum.ipv6, sum.hw_init);
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(airoha_ppe_debugfs_summary);
++
++static int airoha_ppe_debugfs_bind_rate_show(struct seq_file *m, void *private)
++{
++	struct airoha_ppe *ppe = m->private;
++	unsigned int i;
++
++	for (i = 0; i < ppe->eth->soc->num_ppe; i++) {
++		u16 l2b, l3;
++
++		airoha_ppe_get_bind_rate(ppe, i, &l2b, &l3);
++		seq_printf(m, "ppe%u: l2b=%u l3=%u\n", i, l2b, l3);
++	}
++
++	return 0;
++}
++
++static int airoha_ppe_debugfs_bind_rate_open(struct inode *inode,
++					     struct file *file)
++{
++	return single_open(file, airoha_ppe_debugfs_bind_rate_show,
++			   inode->i_private);
++}
++
++static ssize_t airoha_ppe_debugfs_bind_rate_write(struct file *file,
++						  const char __user *user_buf,
++						  size_t count, loff_t *ppos)
++{
++	struct seq_file *m = file->private_data;
++	struct airoha_ppe *ppe = m->private;
++	unsigned int l2b, l3;
++	char buf[32];
++	int ret;
++
++	if (count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, user_buf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++
++	ret = sscanf(buf, "%u %u", &l2b, &l3);
++	if (ret == 1)
++		l3 = l2b;
++	else if (ret != 2)
++		return -EINVAL;
++	if (!l2b || l2b > 0xffff || !l3 || l3 > 0xffff)
++		return -ERANGE;
++
++	airoha_ppe_set_bind_rate(ppe, l2b, l3);
++
++	return count;
++}
++
++static const struct file_operations airoha_ppe_debugfs_bind_rate_fops = {
++	.owner = THIS_MODULE,
++	.open = airoha_ppe_debugfs_bind_rate_open,
++	.read = seq_read,
++	.llseek = seq_lseek,
++	.release = single_release,
++	.write = airoha_ppe_debugfs_bind_rate_write,
++};
++
++static const struct file_operations airoha_ppe_debugfs_aging_fops;
++static const struct file_operations airoha_ppe_debugfs_napi_budget_fops;
++static const struct file_operations airoha_ppe_debugfs_napi_defer_fops;
++
++int airoha_ppe_debugfs_init(struct airoha_ppe *ppe)
++{
++	ppe->debugfs_dir = debugfs_create_dir("ppe", NULL);
++	debugfs_create_file("config", 0444, ppe->debugfs_dir, ppe,
++			    &airoha_ppe_debugfs_config_fops);
++	debugfs_create_file("summary", 0444, ppe->debugfs_dir, ppe,
++			    &airoha_ppe_debugfs_summary_fops);
++	debugfs_create_file("bind_rate", 0644, ppe->debugfs_dir, ppe,
++			    &airoha_ppe_debugfs_bind_rate_fops);
++	debugfs_create_file("aging", 0644, ppe->debugfs_dir, ppe,
++			    &airoha_ppe_debugfs_aging_fops);
++	debugfs_create_file("napi_budget", 0644, ppe->debugfs_dir, ppe,
++			    &airoha_ppe_debugfs_napi_budget_fops);
++	debugfs_create_file("napi_defer", 0644, ppe->debugfs_dir, ppe,
++			    &airoha_ppe_debugfs_napi_defer_fops);
++	debugfs_create_file("entries", 0444, ppe->debugfs_dir, ppe,
++			    &airoha_ppe_debugfs_foe_all_fops);
++	debugfs_create_file("bind", 0444, ppe->debugfs_dir, ppe,
++			    &airoha_ppe_debugfs_foe_bind_fops);
++
++	return 0;
++}
+ static int airoha_ppe_debugfs_aging_show(struct seq_file *m, void *private)
+ {
+ 	struct airoha_ppe *ppe = m->private;

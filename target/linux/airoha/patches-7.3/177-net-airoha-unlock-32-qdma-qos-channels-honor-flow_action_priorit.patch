@@ -1,0 +1,577 @@
+From e289760b9c9ddb794b73527963a94c7c619a3b6c Mon Sep 17 00:00:00 2001
+From: grislux55 <jebchou.hg@gmail.com>
+Date: Sun, 13 Dec 2026 22:24:35 +0800
+Subject: [PATCH] net: airoha: unlock 32 QDMA QoS channels, honor FLOW_ACTION_PRIORITY/DSCP, and add ppe/qos debugfs
+---
+
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
+index a1956811b719..f0a1a9365047 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -1988,7 +1988,10 @@ static void airoha_qdma_init_qos_stats(struct airoha_qdma *qdma)
+ {
+ 	int i;
+ 
+-	for (i = 0; i < AIROHA_NUM_QOS_CHANNELS; i++) {
++	/* AN7581 QDMA provides 32 debug counters (0..31 at 0x400..0x4fc),
++	 * holding cpu_tx + fwd_tx counter pairs for channels 0..15.
++	 */
++	for (i = 0; i < AIROHA_NUM_QOS_STATS_CHANNELS; i++) {
+ 		/* Tx-cpu transferred count */
+ 		airoha_qdma_wr(qdma, REG_CNTR_VAL(i << 1), 0);
+ 		airoha_qdma_wr(qdma, REG_CNTR_CFG(i << 1),
+@@ -2925,11 +2928,11 @@ static u16 airoha_dev_select_queue(struct net_device *netdev,
+ 	 * skb priority.
+ 	 */
+ 	channel = netdev_uses_dsa(netdev) ? skb_get_queue_mapping(skb) : port->id;
+-	channel = channel % AIROHA_NUM_QOS_CHANNELS;
++	channel = channel % AIROHA_DEFAULT_QOS_CHANNELS;
+ 	queue = skb->priority % AIROHA_NUM_QOS_QUEUES;
+ 	queue = channel * AIROHA_NUM_QOS_QUEUES + queue;
+ 
+-	return queue < netdev->num_tx_queues ? queue : 0;
++	return queue < netdev->real_num_tx_queues ? queue : 0;
+ }
+ 
+ static u32 airoha_get_dsa_tag(struct sk_buff *skb, struct net_device *dev)
+@@ -3050,11 +3053,20 @@ netdev_tx_t airoha_dev_xmit_common(
+ 		 */
+ 		nboq = channel;
+ 	} else {
++		u16 qmap = skb_get_queue_mapping(skb);
++		u8 tx_chan, tx_queue;
++
++		if (qmap >= AIROHA_NUM_TX_RING &&
++		    qmap < AIROHA_NUM_NETDEV_TX_RINGS) {
++			tx_chan = qmap - AIROHA_NUM_TX_RING;
++			tx_queue = skb->priority % AIROHA_NUM_QOS_QUEUES;
++		} else {
++			tx_chan = qid / AIROHA_NUM_QOS_QUEUES;
++			tx_queue = qid % AIROHA_NUM_QOS_QUEUES;
++		}
+ 		tag = airoha_get_dsa_tag(skb, owner_netdev);
+-		msg0 = FIELD_PREP(QDMA_ETH_TXMSG_CHAN_MASK,
+-				  qid / AIROHA_NUM_QOS_QUEUES) |
+-		       FIELD_PREP(QDMA_ETH_TXMSG_QUEUE_MASK,
+-				  qid % AIROHA_NUM_QOS_QUEUES) |
++		msg0 = FIELD_PREP(QDMA_ETH_TXMSG_CHAN_MASK, tx_chan) |
++		       FIELD_PREP(QDMA_ETH_TXMSG_QUEUE_MASK, tx_queue) |
+ 		       FIELD_PREP(QDMA_ETH_TXMSG_SP_TAG_MASK, tag);
+ 		nboq = dev->nbq;
+ 	}
+@@ -3352,6 +3364,7 @@ static int airoha_qdma_set_chan_tx_sched(struct net_device *netdev,
+ 	airoha_qdma_rmw(qdma, REG_CHAN_QOS_MODE(channel >> 3),
+ 			CHAN_QOS_MODE_MASK(channel),
+ 			__field_prep(CHAN_QOS_MODE_MASK(channel), mode));
++	qdma->qos_sched_mode[channel] = mode;
+ 
+ 	return 0;
+ }
+@@ -3417,6 +3430,9 @@ static int airoha_qdma_get_tx_ets_stats(struct net_device *netdev, int channel,
+ 	struct airoha_qdma *qdma;
+ 	u64 tx_packets;
+ 
++	if (channel >= AIROHA_NUM_QOS_STATS_CHANNELS)
++		return 0;
++
+ 	qdma = airoha_qdma_deref(dev);
+ 	cpu_tx_packets = airoha_qdma_rr(qdma, REG_CNTR_VAL(channel << 1));
+ 	fwd_tx_packets = airoha_qdma_rr(qdma,
+@@ -3433,29 +3449,83 @@ static int airoha_qdma_get_tx_ets_stats(struct net_device *netdev, int channel,
+ 	return 0;
+ }
+ 
+-static int airoha_tc_setup_qdisc_ets(struct net_device *dev,
++bool airoha_pon_tcont_active(struct airoha_gdm_dev *dev, u32 channel)
++{
++	struct airoha_pon_flow_table *table;
++	u32 tag;
++	unsigned int i;
++
++	if (!dev || channel >= AIROHA_NUM_QOS_CHANNELS)
++		return false;
++
++	tag = READ_ONCE(dev->pon_qdma_tag);
++	if ((tag & AIROHA_PON_QDMA_VALID) &&
++	    FIELD_GET(AIROHA_PON_QDMA_TCONT_MASK, tag) == channel)
++		return true;
++
++	rcu_read_lock();
++	table = rcu_dereference(dev->pon_flow_table);
++	if (table) {
++		for (i = 0; i < table->count; i++) {
++			u32 etag = table->entries[i].tag;
++
++			if ((etag & AIROHA_PON_QDMA_VALID) &&
++			    FIELD_GET(AIROHA_PON_QDMA_TCONT_MASK, etag) == channel) {
++				rcu_read_unlock();
++				return true;
++			}
++		}
++	}
++	rcu_read_unlock();
++
++	return false;
++}
++
++int airoha_qos_validate_channel(struct airoha_gdm_dev *dev, u32 raw_id,
++				u32 *channel_out)
++{
++	if (raw_id >= AIROHA_NUM_QOS_CHANNELS)
++		return -EINVAL;
++
++	if (dev && test_bit(AIROHA_DEV_F_PON, &dev->flags) &&
++	    !airoha_pon_tcont_active(dev, raw_id))
++		return -EINVAL;
++
++	if (channel_out)
++		*channel_out = raw_id;
++
++	return 0;
++}
++
++static int airoha_tc_setup_qdisc_ets(struct net_device *netdev,
+ 				     struct tc_ets_qopt_offload *opt)
+ {
+-	int channel;
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++	u32 channel;
++	int err;
+ 
+ 	if (opt->parent == TC_H_ROOT)
+ 		return -EINVAL;
+ 
+-	channel = TC_H_MIN(opt->parent) % AIROHA_NUM_QOS_CHANNELS;
++	err = airoha_qos_validate_channel(dev, TC_H_MIN(opt->parent), &channel);
++	if (err)
++		return err;
+ 
+ 	switch (opt->command) {
+ 	case TC_ETS_REPLACE:
+-		return airoha_qdma_set_tx_ets_sched(dev, channel, opt);
++		return airoha_qdma_set_tx_ets_sched(netdev, channel, opt);
+ 	case TC_ETS_DESTROY:
+ 		/* PRIO is default qdisc scheduler */
+-		return airoha_qdma_set_tx_prio_sched(dev, channel);
++		return airoha_qdma_set_tx_prio_sched(netdev, channel);
+ 	case TC_ETS_STATS:
+-		return airoha_qdma_get_tx_ets_stats(dev, channel, opt);
++		return airoha_qdma_get_tx_ets_stats(netdev, channel, opt);
+ 	default:
+ 		return -EOPNOTSUPP;
+ 	}
+ }
+ 
++
++
+ static int airoha_qdma_get_rl_param(struct airoha_qdma *qdma, int queue_id,
+ 				    u32 addr, enum trtcm_param_type param,
+ 				    u32 *val_low, u32 *val_high)
+@@ -3698,37 +3768,100 @@ static int airoha_qdma_set_trtcm_token_bucket(struct airoha_qdma *qdma,
+ 					   mode, val);
+ }
+ 
+-static int airoha_qdma_set_tx_rate_limit(struct net_device *netdev,
+-					 int channel, u32 rate,
+-					 u32 bucket_size)
++int airoha_qdma_set_chan_rate_limit(struct airoha_qdma *qdma, int channel,
++				    u32 rate_kbps, u32 bucket_size)
+ {
+-	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+-	struct airoha_qdma *qdma;
+ 	int i, err;
+ 
+-	qdma = airoha_qdma_deref(dev);
++	if (!qdma || channel < 0 || channel >= AIROHA_NUM_QOS_CHANNELS)
++		return -EINVAL;
++
+ 	for (i = 0; i <= TRTCM_PEAK_MODE; i++) {
+ 		err = airoha_qdma_set_trtcm_config(qdma, channel,
+ 						   REG_EGRESS_TRTCM_CFG, i,
+-						   !!rate, TRTCM_METER_MODE);
++						   !!rate_kbps,
++						   TRTCM_METER_MODE);
+ 		if (err)
+ 			return err;
+ 
+ 		err = airoha_qdma_set_trtcm_token_bucket(qdma, channel,
+ 							 REG_EGRESS_TRTCM_CFG,
+-							 i, rate, bucket_size);
++							 i, rate_kbps,
++							 bucket_size);
+ 		if (err)
+ 			return err;
+ 	}
+ 
++	qdma->qos_rate_kbps[channel] = rate_kbps;
++
+ 	return 0;
+ }
+ 
+-static int airoha_tc_htb_modify_queue(struct net_device *dev,
++static int airoha_qdma_set_tx_rate_limit(struct net_device *netdev,
++					 int channel, u32 rate,
++					 u32 bucket_size)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++
++	return airoha_qdma_set_chan_rate_limit(airoha_qdma_deref(dev), channel,
++					       rate, bucket_size);
++}
++
++void airoha_eth_dump_qos(struct airoha_eth *eth, struct seq_file *m)
++{
++	static const char *const sched_str[] = {
++		[TC_SCH_WRR8] = "WRR8",
++		[TC_SCH_SP] = "SP",
++		[TC_SCH_WRR7] = "WRR7",
++		[TC_SCH_WRR6] = "WRR6",
++		[TC_SCH_WRR5] = "WRR5",
++		[TC_SCH_WRR4] = "WRR4",
++		[TC_SCH_WRR3] = "WRR3",
++		[TC_SCH_WRR2] = "WRR2",
++	};
++	int qidx, ch;
++
++	seq_printf(m, "channels=%u stats_channels=%u queues_per_channel=%u\n",
++		   AIROHA_NUM_QOS_CHANNELS, AIROHA_NUM_QOS_STATS_CHANNELS,
++		   AIROHA_NUM_QOS_QUEUES);
++
++	for (qidx = 0; qidx < ARRAY_SIZE(eth->qdma); qidx++) {
++		struct airoha_qdma *qdma = &eth->qdma[qidx];
++
++		if (!qdma->regs)
++			continue;
++
++		for (ch = 0; ch < AIROHA_NUM_QOS_CHANNELS; ch++) {
++			bool busy = test_bit(ch, qdma->qos_channel_map);
++			u32 rate = READ_ONCE(qdma->qos_rate_kbps[ch]);
++			u8 mode = READ_ONCE(qdma->qos_sched_mode[ch]);
++			const char *mstr = mode < ARRAY_SIZE(sched_str) ?
++					   sched_str[mode] : "SP";
++
++			if (!busy && !rate && mode == TC_SCH_SP)
++				continue;
++
++			if (ch < AIROHA_NUM_QOS_STATS_CHANNELS) {
++				u32 cpu_pkts = airoha_qdma_rr(qdma, REG_CNTR_VAL(ch << 1));
++				u32 fwd_pkts = airoha_qdma_rr(qdma, REG_CNTR_VAL((ch << 1) + 1));
++
++				seq_printf(m, "qdma%d ch=%u active=%u sched=%s rate_kbps=%u cpu_tx=%u fwd_tx=%u\n",
++					   qidx, ch, busy, mstr, rate,
++					   cpu_pkts, fwd_pkts);
++			} else {
++				seq_printf(m, "qdma%d ch=%u active=%u sched=%s rate_kbps=%u\n",
++					   qidx, ch, busy, mstr, rate);
++			}
++		}
++	}
++}
++
++static int airoha_tc_htb_modify_queue(struct net_device *netdev,
+ 				      struct tc_htb_qopt_offload *opt)
+ {
+-	u32 channel = TC_H_MIN(opt->classid) % AIROHA_NUM_QOS_CHANNELS;
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+ 	u32 rate = div_u64(opt->rate, 1000) << 3; /* kbps */
++	u32 channel;
+ 	int err;
+ 
+ 	if (opt->parent_classid != TC_HTB_CLASSID_ROOT) {
+@@ -3736,7 +3869,14 @@ static int airoha_tc_htb_modify_queue(struct net_device *dev,
+ 		return -EINVAL;
+ 	}
+ 
+-	err = airoha_qdma_set_tx_rate_limit(dev, channel, rate, opt->quantum);
++	err = airoha_qos_validate_channel(dev, TC_H_MIN(opt->classid), &channel);
++	if (err) {
++		NL_SET_ERR_MSG_MOD(opt->extack,
++				   "invalid or inactive qdma qos channel");
++		return err;
++	}
++
++	err = airoha_qdma_set_tx_rate_limit(netdev, channel, rate, opt->quantum);
+ 	if (err)
+ 		NL_SET_ERR_MSG_MOD(opt->extack,
+ 				   "failed configuring htb offload");
+@@ -3747,10 +3887,19 @@ static int airoha_tc_htb_modify_queue(struct net_device *dev,
+ static int airoha_tc_htb_alloc_leaf_queue(struct net_device *netdev,
+ 					  struct tc_htb_qopt_offload *opt)
+ {
+-	u32 channel = TC_H_MIN(opt->classid) % AIROHA_NUM_QOS_CHANNELS;
+-	int err, num_tx_queues = AIROHA_NUM_TX_RING + channel + 1;
+ 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+ 	struct airoha_qdma *qdma;
++	int err, num_tx_queues;
++	u32 channel;
++
++	err = airoha_qos_validate_channel(dev, TC_H_MIN(opt->classid), &channel);
++	if (err) {
++		NL_SET_ERR_MSG_MOD(opt->extack,
++				   "invalid or inactive qdma qos channel");
++		return err;
++	}
++
++	num_tx_queues = AIROHA_NUM_TX_RING + channel + 1;
+ 
+ 	/* Here we need to check the requested QDMA channel is not already
+ 	 * in use by another net_device running on the same QDMA block.
+@@ -3983,10 +4132,11 @@ static void airoha_tc_remove_htb_queue(struct net_device *netdev, int queue)
+ static int airoha_tc_htb_delete_leaf_queue(struct net_device *netdev,
+ 					   struct tc_htb_qopt_offload *opt)
+ {
+-	u32 channel = TC_H_MIN(opt->classid) % AIROHA_NUM_QOS_CHANNELS;
++	u32 channel = TC_H_MIN(opt->classid);
+ 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+ 
+-	if (!test_bit(channel, dev->qos_sq_bmap)) {
++	if (channel >= AIROHA_NUM_QOS_CHANNELS ||
++	    !test_bit(channel, dev->qos_sq_bmap)) {
+ 		NL_SET_ERR_MSG_MOD(opt->extack, "invalid queue id");
+ 		return -EINVAL;
+ 	}
+@@ -4104,10 +4254,11 @@ static int airoha_tc_htb_destroy(struct net_device *netdev)
+ static int airoha_tc_get_htb_get_leaf_queue(struct net_device *netdev,
+ 					    struct tc_htb_qopt_offload *opt)
+ {
+-	u32 channel = TC_H_MIN(opt->classid) % AIROHA_NUM_QOS_CHANNELS;
++	u32 channel = TC_H_MIN(opt->classid);
+ 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+ 
+-	if (!test_bit(channel, dev->qos_sq_bmap)) {
++	if (channel >= AIROHA_NUM_QOS_CHANNELS ||
++	    !test_bit(channel, dev->qos_sq_bmap)) {
+ 		NL_SET_ERR_MSG_MOD(opt->extack, "invalid queue id");
+ 		return -EINVAL;
+ 	}
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.h b/drivers/net/ethernet/airoha/airoha_eth.h
+index 1d8ad67e63fe..ab253d98a0f2 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -27,7 +27,9 @@
+ #define AIROHA_MAX_MTU			9220
+ #define AIROHA_MAX_RX_SIZE		16128
+ #define AIROHA_MAX_PACKET_SIZE		2048
+-#define AIROHA_NUM_QOS_CHANNELS		4
++#define AIROHA_NUM_QOS_CHANNELS		32
++#define AIROHA_DEFAULT_QOS_CHANNELS	4
++#define AIROHA_NUM_QOS_STATS_CHANNELS	16
+ #define AIROHA_NUM_QOS_QUEUES		8
+ #define AIROHA_NUM_TX_RING		32
+ #define AIROHA_NUM_RX_RING		32
+@@ -624,6 +626,8 @@ struct airoha_qdma {
+ 	struct airoha_queue q_rx[AIROHA_NUM_RX_RING];
+ 
+ 	DECLARE_BITMAP(qos_channel_map, AIROHA_NUM_QOS_CHANNELS);
++	u32 qos_rate_kbps[AIROHA_NUM_QOS_CHANNELS];
++	u8 qos_sched_mode[AIROHA_NUM_QOS_CHANNELS];
+ };
+ 
+ enum airoha_dev_flags {
+@@ -685,7 +689,7 @@ struct airoha_gdm_dev {
+ 	struct {
+ 		u32 cpu_tx_packets;
+ 		u32 fwd_tx_packets;
+-	} qos_stats[AIROHA_NUM_QOS_CHANNELS];
++	} qos_stats[AIROHA_NUM_QOS_STATS_CHANNELS];
+ 
+ 	unsigned long flags;
+ 	int nbq;
+@@ -935,3 +939,14 @@ void airoha_ppe_get_bind_rate(struct airoha_ppe *ppe, int index,
+ void airoha_ppe_set_bind_rate(struct airoha_ppe *ppe, u16 l2b, u16 l3);
+ void airoha_ppe_get_flow_summary(struct airoha_ppe *ppe,
+ 				 struct airoha_ppe_flow_summary *sum);
++bool airoha_pon_tcont_active(struct airoha_gdm_dev *dev, u32 channel);
++int airoha_qos_validate_channel(struct airoha_gdm_dev *dev, u32 raw_id,
++				u32 *channel_out);
++int airoha_qdma_set_chan_rate_limit(struct airoha_qdma *qdma, int channel,
++				    u32 rate_kbps, u32 bucket_size);
++void airoha_eth_dump_qos(struct airoha_eth *eth, struct seq_file *m);
++u8 airoha_ppe_select_qos_queue(bool has_priority, u32 flow_priority,
++			       u8 dsfield);
++struct flow_action_entry;
++int airoha_ppe_parse_mangle_dsfield(const struct flow_action_entry *act,
++				    u8 *dsfield);
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/airoha/airoha_ppe.c
+index b77b23152295..82b09fa60ba2 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -395,6 +395,49 @@ static int airoha_ppe_flow_mangle_ports(const struct flow_action_entry *act,
+ 	return 0;
+ }
+ 
++u8 airoha_ppe_select_qos_queue(bool has_priority, u32 flow_priority,
++			       u8 dsfield)
++{
++	u32 prio = has_priority ? flow_priority : rt_tos2priority(dsfield);
++
++	return prio % AIROHA_NUM_QOS_QUEUES;
++}
++
++int airoha_ppe_parse_mangle_dsfield(const struct flow_action_entry *act,
++				    u8 *dsfield)
++{
++	u32 val, mask, write_bits;
++	u8 keep_mask, new_bits;
++
++	if (!act || !dsfield || act->id != FLOW_ACTION_MANGLE ||
++	    act->mangle.offset != 0)
++		return 0;
++
++	val = be32_to_cpu((__force __be32)act->mangle.val);
++	mask = be32_to_cpu((__force __be32)act->mangle.mask);
++	write_bits = ~mask;
++
++	if (act->mangle.htype == FLOW_ACT_MANGLE_HDR_TYPE_IP4) {
++		if (!write_bits || (write_bits & ~0x00ff0000U))
++			return 0;
++		keep_mask = (mask >> 16) & 0xff;
++		new_bits = (val >> 16) & 0xff;
++		*dsfield = (*dsfield & keep_mask) | (new_bits & ~keep_mask);
++		return 1;
++	}
++
++	if (act->mangle.htype == FLOW_ACT_MANGLE_HDR_TYPE_IP6) {
++		if (!write_bits || (write_bits & ~0x0ff00000U))
++			return 0;
++		keep_mask = (mask >> 20) & 0xff;
++		new_bits = (val >> 20) & 0xff;
++		*dsfield = (*dsfield & keep_mask) | (new_bits & ~keep_mask);
++		return 1;
++	}
++
++	return 0;
++}
++
+ static int airoha_ppe_flow_mangle_ipv4(const struct flow_action_entry *act,
+ 				       struct airoha_flow_data *data)
+ {
+@@ -710,6 +753,7 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
+ 					struct net_device *netdev, int type,
+ 					struct airoha_flow_data *data,
+ 					int l4proto, u8 dsfield,
++					bool has_priority, u32 flow_priority,
+ 					struct airoha_gdm_dev **egress_dev,
+ 					u8 *smac_slot)
+ {
+@@ -779,8 +823,9 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
+ 				channel = dsa_port >= 0 ? dsa_port : port->id;
+ 				channel %= AIROHA_NUM_QOS_CHANNELS;
+ 			}
+-			priority = rt_tos2priority(dsfield);
+-			priority = priority % AIROHA_NUM_QOS_QUEUES;
++			priority = airoha_ppe_select_qos_queue(has_priority,
++							       flow_priority,
++							       dsfield);
+ 			qdata |= FIELD_PREP(AIROHA_FOE_CHANNEL, channel) |
+ 				 FIELD_PREP(AIROHA_FOE_QID, priority);
+ 
+@@ -1694,6 +1739,8 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 	struct net_device *odev = NULL;
+ 	struct flow_action_entry *act;
+ 	u8 dsfield = 0, l4proto = 0, smac_slot = 0;
++	bool has_priority = false;
++	u32 flow_priority = 0;
+ 	struct airoha_foe_entry hwe;
+ 	int err, i, offload_type;
+ 	u16 addr_type = 0;
+@@ -1764,11 +1811,16 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 
+ 			if (act->mangle.htype == FLOW_ACT_MANGLE_HDR_TYPE_ETH)
+ 				airoha_ppe_flow_mangle_eth(act, &data.eth);
++			else
++				airoha_ppe_parse_mangle_dsfield(act, &dsfield);
+ 			break;
+ 		case FLOW_ACTION_REDIRECT:
+ 			odev = act->dev;
+ 			break;
+ 		case FLOW_ACTION_PRIORITY:
++			has_priority = true;
++			flow_priority = act->priority;
++			break;
+ 		case FLOW_ACTION_CSUM:
+ 			break;
+ 		case FLOW_ACTION_VLAN_PUSH:
+@@ -1801,6 +1853,7 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 
+ 	err = airoha_ppe_foe_entry_prepare(eth, &hwe, odev, offload_type,
+ 					   &data, l4proto, dsfield,
++					   has_priority, flow_priority,
+ 					   &egress_dev, &smac_slot);
+ 	if (err) {
+ 		if (err == -EOPNOTSUPP && egress_dev &&
+@@ -1859,9 +1912,22 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 		case FLOW_ACT_MANGLE_HDR_TYPE_UDP:
+ 			err = airoha_ppe_flow_mangle_ports(act, &data);
+ 			break;
+-		case FLOW_ACT_MANGLE_HDR_TYPE_IP4:
++		case FLOW_ACT_MANGLE_HDR_TYPE_IP4: {
++			u8 dummy = 0;
++
++			if (airoha_ppe_parse_mangle_dsfield(act, &dummy))
++				break;
+ 			err = airoha_ppe_flow_mangle_ipv4(act, &data);
+ 			break;
++		}
++		case FLOW_ACT_MANGLE_HDR_TYPE_IP6: {
++			u8 dummy = 0;
++
++			if (airoha_ppe_parse_mangle_dsfield(act, &dummy))
++				break;
++			err = -EOPNOTSUPP;
++			goto put_smac;
++		}
+ 		case FLOW_ACT_MANGLE_HDR_TYPE_ETH:
+ 			/* handled earlier */
+ 			break;
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+index d5ba68e15bbd..9ff8a708c54d 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+@@ -357,6 +357,7 @@ static const struct file_operations airoha_ppe_debugfs_bind_rate_fops = {
+ static const struct file_operations airoha_ppe_debugfs_aging_fops;
+ static const struct file_operations airoha_ppe_debugfs_napi_budget_fops;
+ static const struct file_operations airoha_ppe_debugfs_napi_defer_fops;
++static const struct file_operations airoha_ppe_debugfs_qos_fops;
+ 
+ int airoha_ppe_debugfs_init(struct airoha_ppe *ppe)
+ {
+@@ -375,6 +376,8 @@ int airoha_ppe_debugfs_init(struct airoha_ppe *ppe)
+ 			    &airoha_ppe_debugfs_napi_budget_fops);
+ 	debugfs_create_file("napi_defer", 0644, ppe->debugfs_dir, ppe,
+ 			    &airoha_ppe_debugfs_napi_defer_fops);
++	debugfs_create_file("qos", 0444, ppe->debugfs_dir, ppe,
++			    &airoha_ppe_debugfs_qos_fops);
+ 	debugfs_create_file("entries", 0444, ppe->debugfs_dir, ppe,
+ 			    &airoha_ppe_debugfs_foe_all_fops);
+ 	debugfs_create_file("bind", 0444, ppe->debugfs_dir, ppe,
+@@ -382,6 +385,16 @@ int airoha_ppe_debugfs_init(struct airoha_ppe *ppe)
+ 
+ 	return 0;
+ }
++static int airoha_ppe_debugfs_qos_show(struct seq_file *m, void *private)
++{
++	struct airoha_ppe *ppe = m->private;
++
++	airoha_eth_dump_qos(ppe->eth, m);
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(airoha_ppe_debugfs_qos);
++
+ static int airoha_ppe_debugfs_aging_show(struct seq_file *m, void *private)
+ {
+ 	struct airoha_ppe *ppe = m->private;
+diff --git a/drivers/net/ethernet/airoha/airoha_regs.h b/drivers/net/ethernet/airoha/airoha_regs.h
+index 7b30603fff03..1168b3368d1b 100644
+--- a/drivers/net/ethernet/airoha/airoha_regs.h
++++ b/drivers/net/ethernet/airoha/airoha_regs.h
+@@ -843,7 +843,7 @@
+ #define TXQ_CNGST_QUEUE_NONBLOCKING_MASK(_n)	BIT(_n)
+ 
+ #define REG_CHAN_QOS_MODE(_n)		(0x1040 + ((_n) << 2))
+-#define CHAN_QOS_MODE_MASK(_n)		GENMASK(2 + ((_n) << 2), (_n) << 2)
++#define CHAN_QOS_MODE_MASK(_n)			GENMASK(2 + (((_n) & 0x7) << 2), ((_n) & 0x7) << 2)
+ 
+ #define REG_GLB_TRTCM_CFG		0x1080
+ #define GLB_TRTCM_EN_MASK		BIT(31)

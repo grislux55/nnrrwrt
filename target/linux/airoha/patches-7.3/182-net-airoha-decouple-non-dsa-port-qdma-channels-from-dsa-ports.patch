@@ -1,0 +1,79 @@
+From 8225a2af0b926b6c098991a9580063c0316f6ad6 Mon Sep 17 00:00:00 2001
+From: grislux55 <jebchou.hg@gmail.com>
+Date: Sun, 13 Dec 2026 23:53:52 +0800
+Subject: [PATCH] net: airoha: decouple non-DSA port QDMA channels from DSA ports
+
+Offset non-DSA GDM port channels by AIROHA_MAX_DSA_PORTS + nbq within
+the 0..15 port channel range so GDM4 ports (lan1=11, lan5=12) no
+longer collide with DSA port 4 (lan4=4) or per-client HQoS channels
+(16..31).
+---
+
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.h b/drivers/net/ethernet/airoha/airoha_eth.h
+index 5ec364016ffb..4869c492b85d 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -1003,6 +1003,7 @@ int airoha_qos_validate_channel(struct airoha_gdm_dev *dev, u32 raw_id,
+ int airoha_qdma_set_chan_rate_limit(struct airoha_qdma *qdma, int channel,
+ 				    u32 rate_kbps, u32 bucket_size);
+ void airoha_eth_dump_qos(struct airoha_eth *eth, struct seq_file *m);
++u32 airoha_ppe_select_port_channel(int dsa_port, int port_id, int nbq);
+ u8 airoha_ppe_select_qos_queue(bool has_priority, u32 flow_priority,
+ 			       u8 dsfield);
+ struct flow_action_entry;
+diff --git a/drivers/net/ethernet/airoha/airoha_hwaccel_kunit.c b/drivers/net/ethernet/airoha/airoha_hwaccel_kunit.c
+index 51c5fba40a0e..ab9c3dca3fd6 100644
+--- a/drivers/net/ethernet/airoha/airoha_hwaccel_kunit.c
++++ b/drivers/net/ethernet/airoha/airoha_hwaccel_kunit.c
+@@ -71,6 +71,17 @@ static void airoha_hwaccel_test_qos_channel_validation(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, airoha_qos_validate_channel(dev, 32, &chan),
+ 			-EINVAL);
+ 
++	/* Non-DSA ports (lan1/lan5) never collide with DSA ports (lan2..4)
++	 * or per-client HQoS channels (16..31).
++	 */
++	KUNIT_EXPECT_EQ(test, airoha_ppe_select_port_channel(2, 1, 0), 2U);
++	KUNIT_EXPECT_EQ(test, airoha_ppe_select_port_channel(3, 1, 0), 3U);
++	KUNIT_EXPECT_EQ(test, airoha_ppe_select_port_channel(4, 1, 0), 4U);
++	KUNIT_EXPECT_EQ(test, airoha_ppe_select_port_channel(-1, 4, 0), 11U);
++	KUNIT_EXPECT_EQ(test, airoha_ppe_select_port_channel(-1, 4, 1), 12U);
++	KUNIT_EXPECT_LT(test, airoha_ppe_select_port_channel(-1, 4, 1),
++			(u32)AIROHA_HQOS_CHAN_BASE);
++
+ 	/* Reserved HQoS channel range sits cleanly inside 0..31 above ports. */
+ 	KUNIT_EXPECT_GE(test, AIROHA_HQOS_CHAN_BASE, 16);
+ 	KUNIT_EXPECT_LE(test, AIROHA_HQOS_CHAN_BASE + AIROHA_HQOS_CHAN_COUNT,
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/airoha/airoha_ppe.c
+index a8e9975668c9..54b3ec8fff8f 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -397,6 +397,18 @@ static int airoha_ppe_flow_mangle_ports(const struct flow_action_entry *act,
+ 	return 0;
+ }
+ 
++u32 airoha_ppe_select_port_channel(int dsa_port, int port_id, int nbq)
++{
++	u32 channel;
++
++	if (dsa_port >= 0)
++		channel = dsa_port;
++	else
++		channel = AIROHA_MAX_DSA_PORTS + port_id + nbq;
++
++	return channel % AIROHA_HQOS_CHAN_BASE;
++}
++
+ u8 airoha_ppe_select_qos_queue(bool has_priority, u32 flow_priority,
+ 			       u8 dsfield)
+ {
+@@ -822,8 +834,8 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
+ 				channel = FIELD_GET(AIROHA_PON_QDMA_TCONT_MASK,
+ 						    pon_tag);
+ 			} else {
+-				channel = dsa_port >= 0 ? dsa_port : port->id;
+-				channel %= AIROHA_NUM_QOS_CHANNELS;
++				channel = airoha_ppe_select_port_channel(
++					dsa_port, port->id, dev->nbq);
+ 			}
+ 			priority = airoha_ppe_select_qos_queue(has_priority,
+ 							       flow_priority,

@@ -1,0 +1,31 @@
+From 94d16a06e704798c9a1593e4734114599e4d62ce Mon Sep 17 00:00:00 2001
+From: Hauke Mehrtens <hauke@hauke-m.de>
+Date: Sat, 12 Dec 2026 01:32:29 +0800
+Subject: [PATCH] net: dsa: support EPROBE_DEFER when reading the port MAC
+---
+
+diff --git a/net/dsa/dsa.c b/net/dsa/dsa.c
+index 2771c34e8400..f0717704aa48 100644
+--- a/net/dsa/dsa.c
++++ b/net/dsa/dsa.c
+@@ -511,7 +511,10 @@ static int dsa_port_setup(struct dsa_port *dp)
+ 
+ 		break;
+ 	case DSA_PORT_TYPE_USER:
+-		of_get_mac_address(dp->dn, dp->mac);
++		err = of_get_mac_address(dp->dn, dp->mac);
++		if (err == -EPROBE_DEFER)
++			break;
++
+ 		err = dsa_user_create(dp);
+ 		break;
+ 	}
+@@ -752,6 +755,8 @@ static int dsa_tree_setup_ports(struct dsa_switch_tree *dst)
+ 	list_for_each_entry(dp, &dst->ports, list) {
+ 		if (dsa_port_is_user(dp) || dsa_port_is_unused(dp)) {
+ 			err = dsa_port_setup(dp);
++			if (err == -EPROBE_DEFER)
++				goto teardown;
+ 			if (err) {
+ 				err = dsa_port_setup_as_unused(dp);
+ 				if (err)

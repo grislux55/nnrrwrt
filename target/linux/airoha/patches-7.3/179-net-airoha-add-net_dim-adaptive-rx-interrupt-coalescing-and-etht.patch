@@ -1,0 +1,299 @@
+From f64ebae674060e060488753ef6041fa0c94d8b66 Mon Sep 17 00:00:00 2001
+From: grislux55 <jebchou.hg@gmail.com>
+Date: Sun, 13 Dec 2026 23:15:02 +0800
+Subject: [PATCH] net: airoha: add net_dim adaptive RX interrupt coalescing and ethtool coalesce
+
+Program QDMA REG_RX_DELAY_INT_IDX per RX queue using Linux DIMLIB
+adaptive moderation with five AN7581 20us-step profiles starting at
+zero coalescing delay (0 us / 1 pkt) for interactive traffic and
+scaling up to 80 us / 64 pkts under sustained throughput.
+
+Expose RX coalescing inspection and manual override via ethtool
+get_coalesce/set_coalesce, cancelling pending DIM work when switching
+to manual mode or stopping NAPI.
+---
+
+diff --git a/drivers/net/ethernet/airoha/Kconfig b/drivers/net/ethernet/airoha/Kconfig
+index 6a30c447cb93..a2f8002f03c2 100644
+--- a/drivers/net/ethernet/airoha/Kconfig
++++ b/drivers/net/ethernet/airoha/Kconfig
+@@ -19,6 +19,7 @@ config NET_AIROHA
+ 	tristate "Airoha SoC Gigabit Ethernet support"
+ 	depends on INET
+ 	depends on NET_DSA || !NET_DSA
++	select DIMLIB
+ 	select NET_AIROHA_NPU
+ 	select PAGE_POOL
+ 	select PCS_AIROHA
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
+index 2afa254366e6..2d41a9513fe3 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -1126,6 +1126,7 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ 			}
+ 
+ 			done++;
++			q->rx_dim_bytes += len;
+ 			airoha_qdma_dispatch_pon_control(dev, netdev, skb, msg0);
+ 			continue;
+ 		}
+@@ -1186,6 +1187,7 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ 					     false);
+ 
+ 		done++;
++		q->rx_dim_bytes += q->skb->len;
+ 		if (test_bit(AIROHA_DEV_F_PON, &dev->flags)) {
+ 			u8 channel = FIELD_GET(QDMA_ETH_RXMSG_CHANNEL_MASK, msg0);
+ 
+@@ -1222,6 +1224,65 @@ static void airoha_qdma_rx_refill_work(struct work_struct *work)
+ 	local_bh_enable();
+ }
+ 
++static const struct dim_cq_moder
++airoha_rx_dim_profiles[NET_DIM_PARAMS_NUM_PROFILES] = {
++	{ .usec = 0,  .pkts = 1  },
++	{ .usec = 20, .pkts = 8  },
++	{ .usec = 40, .pkts = 16 },
++	{ .usec = 60, .pkts = 32 },
++	{ .usec = 80, .pkts = 64 },
++};
++
++u32 airoha_qdma_encode_rx_delay_int(u16 usecs, u16 max_frames)
++{
++	u32 pkts, ticks;
++
++	if (!usecs && max_frames <= 1)
++		return 0;
++
++	if (max_frames <= 1 && usecs)
++		pkts = 16;
++	else
++		pkts = min_t(u32, max_frames, RX_DELAY_INT_MAX_FRAMES);
++
++	ticks = clamp_t(u32, DIV_ROUND_UP(usecs, RX_DELAY_INT_TIME_UNIT_US),
++			1, RX_DELAY_INT_MAX_TICKS);
++
++	return FIELD_PREP(RX_DELAY_INT_MAX_PKT_MASK, pkts) |
++	       FIELD_PREP(RX_DELAY_INT_MAX_TIME_MASK, ticks);
++}
++
++static void airoha_qdma_set_rx_delay_int(struct airoha_qdma *qdma, int qid,
++					 u16 usecs, u16 max_frames)
++{
++	struct airoha_queue *q = &qdma->q_rx[qid];
++	u32 val;
++
++	val = airoha_qdma_encode_rx_delay_int(usecs, max_frames);
++	airoha_qdma_rmw(qdma, REG_RX_DELAY_INT_IDX(qid), RX_DELAY_INT_MASK,
++			val);
++	WRITE_ONCE(q->rx_usecs, usecs);
++	WRITE_ONCE(q->rx_max_frames, max_frames);
++}
++
++static void airoha_qdma_rx_dim_work(struct work_struct *work)
++{
++	struct dim *dim = container_of(work, struct dim, work);
++	struct airoha_queue *q = container_of(dim, struct airoha_queue, rx_dim);
++	struct airoha_qdma *qdma = q->qdma;
++	int qid = q - &qdma->q_rx[0];
++	u8 ix;
++
++	if (!READ_ONCE(q->rx_adaptive_coalesce))
++		return;
++
++	ix = min_t(u8, dim->profile_ix, ARRAY_SIZE(airoha_rx_dim_profiles) - 1);
++	airoha_qdma_set_rx_delay_int(qdma, qid,
++				     airoha_rx_dim_profiles[ix].usec,
++				     airoha_rx_dim_profiles[ix].pkts);
++	dim->state = DIM_START_MEASURE;
++}
++
+ static int airoha_qdma_rx_napi_poll(struct napi_struct *napi, int budget)
+ {
+ 	struct airoha_queue *q = container_of(napi, struct airoha_queue, napi);
+@@ -1232,6 +1293,16 @@ static int airoha_qdma_rx_napi_poll(struct napi_struct *napi, int budget)
+ 		done += cur;
+ 	} while (cur && done < budget);
+ 
++	if (done && READ_ONCE(q->rx_adaptive_coalesce)) {
++		struct dim_sample dim_sample = {};
++
++		q->rx_dim_events++;
++		q->rx_dim_packets += done;
++		dim_update_sample(q->rx_dim_events, q->rx_dim_packets,
++				  q->rx_dim_bytes, &dim_sample);
++		net_dim(&q->rx_dim, &dim_sample);
++	}
++
+ 	if (done < budget && napi_complete_done(napi, done)) {
+ 		struct airoha_qdma *qdma = q->qdma;
+ 		int i, intr_reg, qid = q - &qdma->q_rx[0];
+@@ -1309,6 +1380,13 @@ static int airoha_qdma_init_rx_queue(struct airoha_queue *q,
+ 	}
+ 
+ 	q->ndesc = ndesc;
++	q->rx_usecs = 0;
++	q->rx_max_frames = 1;
++	q->rx_adaptive_coalesce = true;
++	q->rx_dim.mode = DIM_CQ_PERIOD_MODE_START_FROM_EQE;
++	q->rx_dim.state = DIM_START_MEASURE;
++	q->rx_dim.profile_ix = 0;
++	INIT_WORK(&q->rx_dim.work, airoha_qdma_rx_dim_work);
+ 	INIT_DELAYED_WORK(&q->refill_work, airoha_qdma_rx_refill_work);
+ 	netif_napi_add_weight(eth->napi_dev, &q->napi,
+ 			      airoha_qdma_rx_napi_poll,
+@@ -2235,8 +2313,9 @@ static void airoha_qdma_cleanup(struct airoha_eth *eth,
+ 		if (!qdma->q_rx[i].ndesc)
+ 			continue;
+ 
+-		cancel_delayed_work_sync(&qdma->q_rx[i].refill_work);
+ 		netif_napi_del(&qdma->q_rx[i].napi);
++		cancel_work_sync(&qdma->q_rx[i].rx_dim.work);
++		cancel_delayed_work_sync(&qdma->q_rx[i].refill_work);
+ 		airoha_qdma_cleanup_rx_queue(&qdma->q_rx[i]);
+ 		if (qdma->q_rx[i].page_pool) {
+ 			page_pool_destroy(qdma->q_rx[i].page_pool);
+@@ -2337,6 +2416,7 @@ static void airoha_qdma_stop_napi(struct airoha_qdma *qdma)
+ 			continue;
+ 
+ 		napi_disable(&qdma->q_rx[i].napi);
++		cancel_work_sync(&qdma->q_rx[i].rx_dim.work);
+ 		cancel_delayed_work_sync(&qdma->q_rx[i].refill_work);
+ 	}
+ }
+@@ -4394,12 +4474,84 @@ const struct net_device_ops airoha_netdev_ops = {
+ 	.ndo_setup_tc		= airoha_dev_tc_setup,
+ };
+ 
++static int airoha_ethtool_get_coalesce(struct net_device *netdev,
++				       struct ethtool_coalesce *ec,
++				       struct kernel_ethtool_coalesce *kec,
++				       struct netlink_ext_ack *extack)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++	struct airoha_qdma *qdma = airoha_qdma_deref(dev);
++	struct airoha_queue *q = &qdma->q_rx[0];
++
++	ec->rx_coalesce_usecs = READ_ONCE(q->rx_usecs);
++	ec->rx_max_coalesced_frames = READ_ONCE(q->rx_max_frames);
++	ec->use_adaptive_rx_coalesce = READ_ONCE(q->rx_adaptive_coalesce);
++
++	return 0;
++}
++
++static int airoha_ethtool_set_coalesce(struct net_device *netdev,
++				       struct ethtool_coalesce *ec,
++				       struct kernel_ethtool_coalesce *kec,
++				       struct netlink_ext_ack *extack)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++	struct airoha_qdma *qdma = airoha_qdma_deref(dev);
++	int i;
++
++	if (ec->rx_coalesce_usecs > RX_DELAY_INT_MAX_USECS) {
++		NL_SET_ERR_MSG_MOD(extack,
++				   "rx_coalesce_usecs exceeds 5100 us hardware limit");
++		return -EINVAL;
++	}
++	if (ec->rx_max_coalesced_frames > RX_DELAY_INT_MAX_FRAMES) {
++		NL_SET_ERR_MSG_MOD(extack,
++				   "rx_max_coalesced_frames exceeds 255 hardware limit");
++		return -EINVAL;
++	}
++	if (ec->use_adaptive_rx_coalesce &&
++	    READ_ONCE(qdma->q_rx[0].rx_adaptive_coalesce) &&
++	    (ec->rx_coalesce_usecs != READ_ONCE(qdma->q_rx[0].rx_usecs) ||
++	     ec->rx_max_coalesced_frames != READ_ONCE(qdma->q_rx[0].rx_max_frames))) {
++		NL_SET_ERR_MSG_MOD(extack,
++				   "disable adaptive-rx before setting manual RX coalescing");
++		return -EINVAL;
++	}
++
++	for (i = 0; i < ARRAY_SIZE(qdma->q_rx); i++) {
++		struct airoha_queue *q = &qdma->q_rx[i];
++
++		if (!q->ndesc)
++			continue;
++
++		if (ec->use_adaptive_rx_coalesce) {
++			WRITE_ONCE(q->rx_adaptive_coalesce, true);
++			q->rx_dim.profile_ix = 0;
++			q->rx_dim.state = DIM_START_MEASURE;
++			airoha_qdma_set_rx_delay_int(qdma, i, 0, 1);
++		} else {
++			WRITE_ONCE(q->rx_adaptive_coalesce, false);
++			cancel_work_sync(&q->rx_dim.work);
++			airoha_qdma_set_rx_delay_int(
++				qdma, i, ec->rx_coalesce_usecs,
++				ec->rx_max_coalesced_frames);
++		}
++	}
++
++	return 0;
++}
++
+ static const struct ethtool_ops airoha_ethtool_ops = {
++	.supported_coalesce_params = ETHTOOL_COALESCE_RX_USECS |
++				     ETHTOOL_COALESCE_RX_MAX_FRAMES |
++				     ETHTOOL_COALESCE_USE_ADAPTIVE_RX,
+ 	.get_drvinfo		= airoha_ethtool_get_drvinfo,
+ 	.get_eth_mac_stats      = airoha_ethtool_get_mac_stats,
+ 	.get_rmon_stats		= airoha_ethtool_get_rmon_stats,
+ 	.get_link_ksettings	= airoha_ethtool_get_link_ksettings,
+ 	.set_link_ksettings	= airoha_ethtool_set_link_ksettings,
++	.get_coalesce		= airoha_ethtool_get_coalesce,
++	.set_coalesce		= airoha_ethtool_set_coalesce,
+ 	.get_link		= ethtool_op_get_link,
+ };
+ 
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.h b/drivers/net/ethernet/airoha/airoha_eth.h
+index 8dbcfad11156..1efeaea52660 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -9,6 +9,7 @@
+ 
+ #include <linux/airoha-eth.h>
+ #include <linux/debugfs.h>
++#include <linux/dim.h>
+ #include <linux/etherdevice.h>
+ #include <linux/iopoll.h>
+ #include <linux/kernel.h>
+@@ -218,6 +219,13 @@ struct airoha_queue {
+ 	bool flushing;
+ 
+ 	struct napi_struct napi;
++	struct dim rx_dim;
++	u64 rx_dim_packets;
++	u64 rx_dim_bytes;
++	u16 rx_dim_events;
++	u16 rx_usecs;
++	u16 rx_max_frames;
++	bool rx_adaptive_coalesce;
+ 	struct delayed_work refill_work;
+ 	struct page_pool *page_pool;
+ 	struct sk_buff *skb;
+@@ -991,5 +999,6 @@ bool airoha_hqos_apply_qdata(const struct airoha_hqos_table *tbl,
+ int airoha_ppe_hqos_replace(struct airoha_ppe *ppe, const char *buf);
+ void airoha_ppe_hqos_clear(struct airoha_ppe *ppe);
+ void airoha_ppe_hqos_dump(struct airoha_ppe *ppe, struct seq_file *m);
++u32 airoha_qdma_encode_rx_delay_int(u16 usecs, u16 max_frames);
+ 
+ #endif /* AIROHA_ETH_H */
+diff --git a/drivers/net/ethernet/airoha/airoha_regs.h b/drivers/net/ethernet/airoha/airoha_regs.h
+index 1168b3368d1b..c5c84844b34a 100644
+--- a/drivers/net/ethernet/airoha/airoha_regs.h
++++ b/drivers/net/ethernet/airoha/airoha_regs.h
+@@ -758,6 +758,13 @@
+ 	(((_n) < 16) ? 0x0214 + ((_n) << 5) : 0x0e14 + (((_n) - 16) << 5))
+ 
+ #define RX_DELAY_INT_MASK		GENMASK(15, 0)
++#define RX_DELAY_INT_MAX_PKT_MASK	GENMASK(15, 8)
++#define RX_DELAY_INT_MAX_TIME_MASK	GENMASK(7, 0)
++#define RX_DELAY_INT_TIME_UNIT_US	20
++#define RX_DELAY_INT_MAX_FRAMES		255
++#define RX_DELAY_INT_MAX_TICKS		255
++#define RX_DELAY_INT_MAX_USECS		(RX_DELAY_INT_MAX_TICKS * \
++					 RX_DELAY_INT_TIME_UNIT_US)
+ 
+ #define RX_RING_DMA_IDX_MASK		GENMASK(15, 0)
+ 

@@ -1,0 +1,231 @@
+From b3c5867aa86a52aba020b50ddd94017825016463 Mon Sep 17 00:00:00 2001
+From: grislux55 <jebchou.hg@gmail.com>
+Date: Sat, 12 Dec 2026 10:29:36 +0800
+Subject: [PATCH] kconfig: expose OpenWrt-selectable library, crypto, netfilter and tunnel symbols
+
+Add Kconfig prompts to tristate library/crypto/ASN1/OID/UDP-tunnel symbols
+required as loadable modules by OpenWrt kmod packages (consolidates 3 OpenWrt
+Kconfig visibility patches into a single commit).
+---
+
+diff --git a/crypto/Kconfig b/crypto/Kconfig
+index 981d5dc422d4..45e531f5dcf9 100644
+--- a/crypto/Kconfig
++++ b/crypto/Kconfig
+@@ -53,7 +53,7 @@ config CRYPTO_FIPS_VERSION
+ 	  By default the KERNELRELEASE value is used.
+ 
+ config CRYPTO_ALGAPI
+-	tristate
++	tristate "ALGAPI"
+ 	select CRYPTO_ALGAPI2
+ 	help
+ 	  This option provides the API for cryptographic algorithms.
+@@ -62,7 +62,7 @@ config CRYPTO_ALGAPI2
+ 	tristate
+ 
+ config CRYPTO_AEAD
+-	tristate
++	tristate "AEAD"
+ 	select CRYPTO_AEAD2
+ 	select CRYPTO_ALGAPI
+ 
+@@ -80,7 +80,7 @@ config CRYPTO_SIG2
+ 	select CRYPTO_ALGAPI2
+ 
+ config CRYPTO_SKCIPHER
+-	tristate
++	tristate "SKCIPHER"
+ 	select CRYPTO_SKCIPHER2
+ 	select CRYPTO_ALGAPI
+ 	select CRYPTO_ECB
+@@ -90,7 +90,7 @@ config CRYPTO_SKCIPHER2
+ 	select CRYPTO_ALGAPI2
+ 
+ config CRYPTO_HASH
+-	tristate
++	tristate "HASH"
+ 	select CRYPTO_HASH2
+ 	select CRYPTO_ALGAPI
+ 
+@@ -99,7 +99,7 @@ config CRYPTO_HASH2
+ 	select CRYPTO_ALGAPI2
+ 
+ config CRYPTO_RNG
+-	tristate
++	tristate "RNG"
+ 	select CRYPTO_RNG2
+ 	select CRYPTO_ALGAPI
+ 
+diff --git a/init/Kconfig b/init/Kconfig
+index ad592fdf29af..524b48929ff0 100644
+--- a/init/Kconfig
++++ b/init/Kconfig
+@@ -2339,7 +2339,7 @@ config PADATA
+ 	bool
+ 
+ config ASN1
+-	tristate
++	tristate "ASN1"
+ 	help
+ 	  Build a simple ASN.1 grammar compiler that produces a bytecode output
+ 	  that can be interpreted by the ASN.1 stream decoder and used to
+diff --git a/lib/Kconfig b/lib/Kconfig
+index 4e6b34c3346d..c5f38a88354f 100644
+--- a/lib/Kconfig
++++ b/lib/Kconfig
+@@ -311,16 +311,16 @@ config BCH_CONST_T
+ # Textsearch support is select'ed if needed
+ #
+ config TEXTSEARCH
+-	bool
++	bool "Textsearch support"
+ 
+ config TEXTSEARCH_KMP
+-	tristate
++	tristate "Textsearch KMP"
+ 
+ config TEXTSEARCH_BM
+-	tristate
++	tristate "Textsearch BM"
+ 
+ config TEXTSEARCH_FSM
+-	tristate
++	tristate "Textsearch FSM"
+ 
+ config BTREE
+ 	bool
+@@ -482,7 +482,7 @@ config LIBFDT
+ 	bool
+ 
+ config OID_REGISTRY
+-	tristate
++	tristate "OID"
+ 	help
+ 	  Enable fast lookup object identifier registry.
+ 
+diff --git a/lib/crc/Kconfig b/lib/crc/Kconfig
+index 927fc6a6b2b9..0fbf04be20c5 100644
+--- a/lib/crc/Kconfig
++++ b/lib/crc/Kconfig
+@@ -3,43 +3,43 @@
+ # Kconfig for the kernel's cyclic redundancy check (CRC) library code
+ 
+ config CRC4
+-	tristate
++	tristate "CRC4 functions"
+ 	help
+ 	  The CRC4 library functions.  Select this if your module uses any of
+ 	  the functions from <linux/crc4.h>.
+ 
+ config CRC7
+-	tristate
++	tristate "CRC7 functions"
+ 	help
+ 	  The CRC7 library functions.  Select this if your module uses any of
+ 	  the functions from <linux/crc7.h>.
+ 
+ config CRC8
+-	tristate
++	tristate "CRC8 functions"
+ 	help
+ 	  The CRC8 library functions.  Select this if your module uses any of
+ 	  the functions from <linux/crc8.h>.
+ 
+ config CRC16
+-	tristate
++	tristate "CRC16 functions"
+ 	help
+ 	  The CRC16 library functions.  Select this if your module uses any of
+ 	  the functions from <linux/crc16.h>.
+ 
+ config CRC_CCITT
+-	tristate
++	tristate "CRC-CCITT functions"
+ 	help
+ 	  The CRC-CCITT library functions.  Select this if your module uses any
+ 	  of the functions from <linux/crc-ccitt.h>.
+ 
+ config CRC_ITU_T
+-	tristate
++	tristate "CRC ITU-T V.41 functions"
+ 	help
+ 	  The CRC-ITU-T library functions.  Select this if your module uses
+ 	  any of the functions from <linux/crc-itu-t.h>.
+ 
+ config CRC_T10DIF
+-	tristate
++	tristate "CRC calculation for the T10 Data Integrity Field"
+ 	help
+ 	  The CRC-T10DIF library functions.  Select this if your module uses
+ 	  any of the functions from <linux/crc-t10dif.h>.
+@@ -54,7 +54,7 @@ config CRC_T10DIF_ARCH
+ 	default y if X86
+ 
+ config CRC32
+-	tristate
++	tristate "CRC32/CRC32c functions"
+ 	select BITREVERSE
+ 	help
+ 	  The CRC32 library functions.  Select this if your module uses any of
+@@ -74,7 +74,7 @@ config CRC32_ARCH
+ 	default y if X86
+ 
+ config CRC64
+-	tristate
++	tristate "CRC64 functions"
+ 	help
+ 	  The CRC64 library functions.  Select this if your module uses any of
+ 	  the functions from <linux/crc64.h>.
+diff --git a/lib/crypto/Kconfig b/lib/crypto/Kconfig
+index 83b4a211c15d..f733dfe2fa51 100644
+--- a/lib/crypto/Kconfig
++++ b/lib/crypto/Kconfig
+@@ -77,7 +77,7 @@ config CRYPTO_LIB_AES_XTS
+ 	  The AES-XTS library functions.
+ 
+ config CRYPTO_LIB_ARC4
+-	tristate
++	tristate "ARC4 cipher library"
+ 
+ config CRYPTO_LIB_GF128MUL
+ 	tristate
+diff --git a/net/Kconfig b/net/Kconfig
+index 76ab44aa439a..ccb9987bd9dc 100644
+--- a/net/Kconfig
++++ b/net/Kconfig
+@@ -488,7 +488,7 @@ config NET_DEVLINK
+ 	default n
+ 
+ config PAGE_POOL
+-	bool
++	bool "Page pool support"
+ 
+ config PAGE_POOL_STATS
+ 	default n
+diff --git a/net/ipv4/Kconfig b/net/ipv4/Kconfig
+index 301b47660305..de86729c6b55 100644
+--- a/net/ipv4/Kconfig
++++ b/net/ipv4/Kconfig
+@@ -314,7 +314,7 @@ config NET_IPVTI
+ 	  on top.
+ 
+ config NET_UDP_TUNNEL
+-	tristate
++	tristate "IP: UDP tunneling support"
+ 	select NET_IP_TUNNEL
+ 	default n
+ 
+diff --git a/net/netfilter/Kconfig b/net/netfilter/Kconfig
+index 1ef44423b61a..3ef57c757a9a 100644
+--- a/net/netfilter/Kconfig
++++ b/net/netfilter/Kconfig
+@@ -22,7 +22,7 @@ config NETFILTER_SKIP_EGRESS
+ 	def_bool NETFILTER_EGRESS && (NET_CLS_ACT || IFB)
+ 
+ config NETFILTER_NETLINK
+-	bool
++	bool "Netfilter NFNETLINK interface"
+ 
+ config NETFILTER_FAMILY_BRIDGE
+ 	bool

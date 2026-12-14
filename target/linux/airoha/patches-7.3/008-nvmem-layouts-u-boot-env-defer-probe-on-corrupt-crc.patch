@@ -1,0 +1,27 @@
+From 21144afbe394bf9da4891c92ff08095aa3968ddf Mon Sep 17 00:00:00 2001
+From: grislux55 <jebchou.hg@gmail.com>
+Date: Fri, 11 Dec 2026 19:07:46 +0800
+Subject: [PATCH] nvmem: layouts: u-boot-env: defer probe on corrupt CRC
+---
+
+diff --git a/drivers/nvmem/layouts/u-boot-env.c b/drivers/nvmem/layouts/u-boot-env.c
+index 33ec2350386f..6a2361d931d2 100644
+--- a/drivers/nvmem/layouts/u-boot-env.c
++++ b/drivers/nvmem/layouts/u-boot-env.c
+@@ -87,6 +87,7 @@ static int u_boot_env_parse_cells(struct device *dev, struct nvmem_device *nvmem
+ int u_boot_env_parse(struct device *dev, struct nvmem_device *nvmem,
+ 		     enum u_boot_env_format format)
+ {
++	struct device_node *np = dev->of_node;
+ 	size_t crc32_data_offset;
+ 	size_t crc32_data_len;
+ 	size_t crc32_offset;
+@@ -151,7 +152,7 @@ int u_boot_env_parse(struct device *dev, struct nvmem_device *nvmem,
+ 	calc = crc32_le(~0, buf + crc32_data_offset, crc32_data_len) ^ ~0L;
+ 	if (calc != crc32) {
+ 		dev_err(dev, "Invalid calculated CRC32: 0x%08x (expected: 0x%08x)\n", calc, crc32);
+-		err = -EINVAL;
++		err = of_property_read_bool(np, "allow-probe-defer") ? -EPROBE_DEFER : -EINVAL;
+ 		goto err_kfree;
+ 	}
+ 

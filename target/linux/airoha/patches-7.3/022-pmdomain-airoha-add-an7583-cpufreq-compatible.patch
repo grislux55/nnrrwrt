@@ -1,0 +1,23 @@
+From 17f4047b7dd7c56de6c5bb64d5300cdcb6bf9679 Mon Sep 17 00:00:00 2001
+From: Daniel Schwierzeck <daniel.schwierzeck@zyxel.eu>
+Date: Wed, 8 Jul 2026 18:13:36 +0200
+Subject: [PATCH] pmdomain: airoha: Add AN7583 cpufreq compatible
+
+Add the SoC compatible to enable cpufreq power domain support
+for the AN7583 SoC.
+
+Signed-off-by: Daniel Schwierzeck <daniel.schwierzeck@zyxel.eu>
+---
+
+diff --git a/drivers/pmdomain/mediatek/airoha-cpu-pmdomain.c b/drivers/pmdomain/mediatek/airoha-cpu-pmdomain.c
+index 5efd7a38f4da..198fe4eca948 100644
+--- a/drivers/pmdomain/mediatek/airoha-cpu-pmdomain.c
++++ b/drivers/pmdomain/mediatek/airoha-cpu-pmdomain.c
+@@ -118,6 +118,7 @@ static void airoha_cpu_pmdomain_remove(struct platform_device *pdev)
+ }
+ 
+ static const struct of_device_id airoha_cpu_pmdomain_of_match[] = {
++	{ .compatible = "airoha,an7583-cpufreq" },
+ 	{ .compatible = "airoha,en7581-cpufreq" },
+ 	{ },
+ };

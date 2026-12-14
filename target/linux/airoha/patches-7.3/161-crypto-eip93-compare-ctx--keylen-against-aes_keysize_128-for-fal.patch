@@ -1,0 +1,41 @@
+From bf50e2d00215340526137b6490f8950d73392f4b Mon Sep 17 00:00:00 2001
+From: grislux55 <jebchou.hg@gmail.com>
+Date: Sat, 12 Dec 2026 11:14:00 +0800
+Subject: [PATCH] crypto: eip93: compare ctx->keylen against AES_KEYSIZE_128 for fallback length
+
+eip93_skcipher_crypt() checked (AES_KEYSIZE_128 ? ...) which is a compile-time non-zero constant, always selecting CONFIG_CRYPTO_DEV_EIP93_AES_128_SW_MAX_LEN even for AES-192/256. Save keylen in struct eip93_crypto_ctx during setkey and compare ctx->keylen == AES_KEYSIZE_128.
+---
+
+diff --git a/drivers/crypto/inside-secure/eip93/eip93-cipher.c b/drivers/crypto/inside-secure/eip93/eip93-cipher.c
+index d5a34e781b53..7c146520ffb0 100644
+--- a/drivers/crypto/inside-secure/eip93/eip93-cipher.c
++++ b/drivers/crypto/inside-secure/eip93/eip93-cipher.c
+@@ -152,6 +152,7 @@ static int eip93_skcipher_setkey(struct crypto_skcipher *ctfm, const u8 *key,
+ 
+ 	eip93_set_sa_record(sa_record, keylen, flags);
+ 
++	ctx->keylen = keylen;
+ 	memcpy(sa_record->sa_key, key, keylen);
+ 	ctx->sa_nonce = nonce;
+ 	sa_record->sa_nonce = nonce;
+@@ -181,7 +182,7 @@ static int eip93_skcipher_crypt(struct skcipher_request *req, bool encrypt)
+ 			return -EINVAL;
+ 
+ 	if (fallback &&
+-	    req->cryptlen <= (AES_KEYSIZE_128 ?
++	    req->cryptlen <= (ctx->keylen == AES_KEYSIZE_128 ?
+ 			      CONFIG_CRYPTO_DEV_EIP93_AES_128_SW_MAX_LEN :
+ 			      CONFIG_CRYPTO_DEV_EIP93_GENERIC_SW_MAX_LEN)) {
+ 		skcipher_request_set_tfm(&rctx->fallback_req, ctx->fallback);
+diff --git a/drivers/crypto/inside-secure/eip93/eip93-cipher.h b/drivers/crypto/inside-secure/eip93/eip93-cipher.h
+index 2cd15d2a9b36..cedcbcdcea99 100644
+--- a/drivers/crypto/inside-secure/eip93/eip93-cipher.h
++++ b/drivers/crypto/inside-secure/eip93/eip93-cipher.h
+@@ -22,6 +22,7 @@ struct eip93_crypto_ctx {
+ 	unsigned int			assoclen;
+ 	bool				set_assoc;
+ 	enum eip93_alg_type		type;
++	unsigned int			keylen;
+ 	struct crypto_skcipher		*fallback;
+ };
+ 
