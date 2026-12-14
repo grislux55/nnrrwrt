@@ -303,10 +303,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .ccache
-          key: nnrrwrt-ccache-v1-${{ matrix.target }}-${{ github.sha }}
+          key: nnrrwrt-ccache-v2-${{ matrix.target }}-${{ github.sha }}
           restore-keys: |
-            nnrrwrt-ccache-v1-${{ matrix.target }}-
-            ponwrt-ccache-v1-${{ matrix.target }}-
+            nnrrwrt-ccache-v2-${{ matrix.target }}-
 
       - name: Download sources
         run: make download -j"$(nproc)"
