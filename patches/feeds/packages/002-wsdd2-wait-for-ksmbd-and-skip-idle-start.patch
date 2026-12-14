@@ -1,0 +1,80 @@
+From: grislux55 <jebchou.hg@gmail.com>
+Subject: [PATCH] wsdd2: skip idle delay and wait for ksmbd startup
+
+Avoid sleeping 5 seconds on idle boots when no SMB server is loaded, while
+waiting up to 10 seconds for ksmbd.mountd to register as running when
+ksmbd.ko is already loaded (e.g. triggered from USB hotplug).
+
+---
+--- a/net/wsdd2/files/wsdd2.init
++++ b/net/wsdd2/files/wsdd2.init
+@@ -9,33 +9,44 @@
+ WG_PARM="WORKGROUP"
+ BI_PARM=""
+ 
+-start_service() {
+-
+-	. /lib/functions/network.sh
+-
+-	# needs long delay, otherwise service may not register correctly on stratup/reboot (not sure what the issues is?)
+-	sleep 5
+-
++resolve_smb_conf() {
+ 	if [ -e /etc/ksmbd/ksmbd.conf ] && [ -e /etc/init.d/ksmbd ] && /etc/init.d/ksmbd running; then
+ 		SMB_CONF="/etc/ksmbd/ksmbd.conf"
+-	fi
+-
+-	[ -e /etc/samba/smb.conf ] && {
++		return 0
++	elif [ -e /etc/samba/smb.conf ]; then
+ 		if [ -e /etc/init.d/samba4 ] && /etc/init.d/samba4 running; then
+ 			SMB_CONF="/etc/samba/smb.conf"
++			return 0
+ 		elif [ -e /etc/init.d/samba ] && /etc/init.d/samba running; then
+ 			SMB_CONF="/etc/samba/smb.conf"
++			return 0
+ 		fi
+-	}
++	fi
++	return 1
++}
++
++start_service() {
++	SMB_CONF=""
++
++	if ! resolve_smb_conf && [ -e /sys/module/ksmbd ]; then
++		local tries=0
++		while [ "$tries" -lt 10 ]; do
++			sleep 1
++			resolve_smb_conf && break
++			tries=$((tries + 1))
++		done
++	fi
++
++	[ -z "$SMB_CONF" ] && return 0
++
++	. /lib/functions/network.sh
++
++	# needs long delay, otherwise service may not register correctly on stratup/reboot (not sure what the issues is?)
++	sleep 5
+ 
+-	[ -z "$SMB_CONF" ] && {
+-		logger -p daemon.info -t 'wsdd2' "samba36/4 or ksmbd is not running"
+-		return
+-	}
+-	
+ 	# cleanup comments
+ 	local smb_conf
+-	smb_conf="$(grep '^[[:blank:]]*[^[:blank:]#;]' $SMB_CONF)"
++	smb_conf="$(grep '^[[:blank:]]*[^[:blank:]#;]' "$SMB_CONF")"
+ 
+ 	local nb_name
+ 	nb_name="$(echo "$smb_conf" | grep -i 'netbios name' | awk -F'=' '{print $2}' | tr -d ' \n')"
+@@ -87,6 +98,6 @@
+ }
+ 
+ service_triggers() {
+-	# PROCD_RELOAD_DELAY=1000
++	PROCD_RELOAD_DELAY=2000
+ 	procd_add_reload_trigger "dhcp" "system" "samba" "samba4" "ksmbd"
+ }

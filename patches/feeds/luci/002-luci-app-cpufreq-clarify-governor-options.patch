@@ -1,0 +1,467 @@
+From: grislux55 <jebchou.hg@gmail.com>
+Subject: [PATCH] luci-app-cpufreq: clarify governor options and MHz frequency display
+
+Show governor-appropriate frequency fields (min/max for dynamic governors,
+locked target for performance/userspace, power-saving frequency for
+powersave), format frequencies in MHz, and update Simplified Chinese copy.
+
+---
+--- a/applications/luci-app-cpufreq/htdocs/luci-static/resources/view/cpufreq.js
++++ b/applications/luci-app-cpufreq/htdocs/luci-static/resources/view/cpufreq.js
+@@ -9,6 +9,38 @@
+ 'require uci';
+ 'require view';
+ 
++function formatFreq(freq) {
++	const khz = parseInt(freq, 10);
++	if (Number.isNaN(khz) || khz <= 0)
++		return String(freq);
++	if (khz >= 1000) {
++		const mhz = khz / 1000;
++		return Number.isInteger(mhz)
++			? '%d MHz'.format(mhz)
++			: '%.1f MHz'.format(mhz);
++	}
++	return '%d kHz'.format(khz);
++}
++
++function governorLabel(gov) {
++	switch (gov) {
++	case 'schedutil':
++		return _('schedutil (Load-guided dynamic scaling)');
++	case 'ondemand':
++		return _('ondemand (Threshold-triggered scaling)');
++	case 'conservative':
++		return _('conservative (Stepwise dynamic scaling)');
++	case 'performance':
++		return _('performance (Lock target frequency)');
++	case 'powersave':
++		return _('powersave (Lock power-saving frequency)');
++	case 'userspace':
++		return _('userspace (Fixed manual frequency)');
++	default:
++		return gov;
++	}
++}
++
+ return view.extend({
+ 	load() {
+ 		return Promise.all([
+@@ -21,7 +53,7 @@
+ 		let m, s, o;
+ 
+ 		m = new form.Map('cpufreq', _('CPU Freq Settings'),
+-			_('Set CPU Scaling Governor to Max Performance or Balance Mode'));
++			_('Configure CPU scaling governor and operating frequencies.'));
+ 
+ 		s = m.section(form.NamedSection, 'cpufreq', 'settings');
+ 
+@@ -35,43 +67,121 @@
+ 					E('h3', {}, _('Unsupported device!')),
+ 					E('p', {}, _('Your device/kernel does not support CPU frequency scaling.'))
+ 				]);
+-			}
++			};
+ 		} else {
+-			/* Mark user edited */
+ 			let ss = m.section(form.NamedSection, 'global', 'settings');
+ 			let so = ss.option(form.HiddenValue, 'set');
+-			so.load = (/* ... */) => { return 1 };
++			so.load = () => 1;
+ 			so.readonly = true;
+ 			so.rmempty = false;
+ 
+ 			for (let i in data[1]) {
+-				let index = data[1][i].index;
++				const index = data[1][i].index;
++				const rawFreqs = Array.isArray(data[1][i].freqs) ? data[1][i].freqs : [];
++				const freqs = rawFreqs.slice().sort((a, b) => parseInt(a, 10) - parseInt(b, 10));
++				const governors = Array.isArray(data[1][i].governors) ? data[1][i].governors : [];
++				if (freqs.length === 0 || governors.length === 0)
++					continue;
++
++				const lowestFreq = freqs[0];
++				const highestFreq = freqs[freqs.length - 1];
++				const fixedTargetGovs = governors.filter(g => g === 'performance' || g === 'userspace');
++				const hasPowersave = governors.includes('powersave');
++				const dynamicGovs = governors.filter(g => g !== 'performance' && g !== 'userspace' && g !== 'powersave');
++
+ 				s.tab(index, i, _('<h4>Apply for CPU %s.</h4>').format(data[1][i].cpus));
+ 
+ 				o = s.taboption(index, form.ListValue, 'governor' + index, _('CPU Scaling Governor'));
+-				for (let gov of data[1][i].governors)
+-					o.value(gov);
++				for (const gov of governors)
++					o.value(gov, governorLabel(gov));
+ 				o.rmempty = false;
+ 
+-				o = s.taboption(index, form.ListValue, 'minfreq' + index, _('Min Idle CPU Freq'));
+-				for (let freq of data[1][i].freqs)
+-					o.value(freq);
+-				o.rmempty = false;
++				if (dynamicGovs.length > 0) {
++					o = s.taboption(index, form.ListValue, 'minfreq' + index, _('Minimum Idle Frequency'),
++						_('Lower frequency bound during idle or light load.'));
++					for (const freq of freqs)
++						o.value(freq, formatFreq(freq));
++					for (const gov of dynamicGovs)
++						o.depends('governor' + index, gov);
++					o.default = lowestFreq;
++					o.rmempty = false;
++					o.retain = true;
++					o.forcewrite = true;
++					o.remove = function() {};
++
++					o = s.taboption(index, form.ListValue, 'maxfreq' + index, _('Maximum Scaling Frequency'),
++						_('Upper frequency bound under load.'));
++					for (const freq of freqs)
++						o.value(freq, formatFreq(freq));
++					for (const gov of dynamicGovs)
++						o.depends('governor' + index, gov);
++					o.default = highestFreq;
++					o.rmempty = false;
++					o.retain = true;
++					o.forcewrite = true;
++					o.remove = function() {};
++					o.validate = function(section_id, value) {
++						if (!section_id)
++							return true;
++						if (value === null || value === '')
++							return _('Expecting: %s').format('non-empty value');
++
++						const minOpt = this.map.lookupOption('minfreq' + index, section_id);
++						const minfreq = minOpt && minOpt[0] ? minOpt[0].formvalue(section_id) : null;
++						if (minfreq && parseInt(value, 10) < parseInt(minfreq, 10))
++							return _('Max CPU Freq cannot be lower than Min CPU Freq.');
+ 
+-				o = s.taboption(index, form.ListValue, 'maxfreq' + index, _('Max Turbo Boost CPU Freq'));
+-				for (let freq of data[1][i].freqs)
+-					o.value(freq);
+-				o.validate = function(section_id, value) {
+-					if (!section_id)
+ 						return true;
+-					else if (value === null || value === '')
+-						return _('Expecting: %s').format('non-empty value');
++					};
++				}
+ 
+-					let minfreq = this.map.lookupOption('minfreq' + index, section_id)[0].formvalue(section_id);
+-					if (parseInt(value) < parseInt(minfreq))
+-						return _('Max CPU Freq cannot be lower than Min CPU Freq.');
++				if (fixedTargetGovs.length > 0) {
++					o = s.taboption(index, form.ListValue, '_targetfreq' + index, _('Locked CPU Frequency'),
++						_('CPU stays at the selected frequency in this mode.'));
++					for (const freq of freqs)
++						o.value(freq, formatFreq(freq));
++					for (const gov of fixedTargetGovs)
++						o.depends('governor' + index, gov);
++					o.default = highestFreq;
++					o.rmempty = false;
++					o.retain = true;
++					o.forcewrite = true;
++					o.remove = function() {};
++					o.cfgvalue = function(section_id) {
++						return uci.get('cpufreq', section_id, 'maxfreq' + index) || highestFreq;
++					};
++					o.write = function(section_id, formvalue) {
++						uci.set('cpufreq', section_id, 'maxfreq' + index, formvalue);
++						const curMin = uci.get('cpufreq', section_id, 'minfreq' + index);
++						if (!curMin)
++							uci.set('cpufreq', section_id, 'minfreq' + index, lowestFreq);
++						else if (parseInt(curMin, 10) > parseInt(formvalue, 10))
++							uci.set('cpufreq', section_id, 'minfreq' + index, formvalue);
++					};
++				}
+ 
+-					return true;
++				if (hasPowersave) {
++					o = s.taboption(index, form.ListValue, '_savefreq' + index, _('Power-Saving CPU Frequency'),
++						_('CPU stays at the selected power-saving frequency.'));
++					for (const freq of freqs)
++						o.value(freq, formatFreq(freq));
++					o.depends('governor' + index, 'powersave');
++					o.default = lowestFreq;
++					o.rmempty = false;
++					o.retain = true;
++					o.forcewrite = true;
++					o.remove = function() {};
++					o.cfgvalue = function(section_id) {
++						return uci.get('cpufreq', section_id, 'minfreq' + index) || lowestFreq;
++					};
++					o.write = function(section_id, formvalue) {
++						uci.set('cpufreq', section_id, 'minfreq' + index, formvalue);
++						const curMax = uci.get('cpufreq', section_id, 'maxfreq' + index);
++						if (!curMax)
++							uci.set('cpufreq', section_id, 'maxfreq' + index, highestFreq);
++						else if (parseInt(curMax, 10) < parseInt(formvalue, 10))
++							uci.set('cpufreq', section_id, 'maxfreq' + index, formvalue);
++					};
+ 				}
+ 
+ 				o = s.taboption(index, form.Value, 'sdfactor' + index, _('CPU Switching Sampling rate'),
+@@ -80,6 +190,8 @@
+ 				o.default = '10';
+ 				o.depends('governor' + index, 'ondemand');
+ 				o.rmempty = false;
++				o.retain = true;
++				o.remove = function() {};
+ 
+ 				o = s.taboption(index, form.Value, 'upthreshold' + index, _('CPU Switching Threshold'),
+ 					_('Kernel make a decision on whether it should increase the frequency (%)'));
+@@ -87,6 +199,8 @@
+ 				o.default = '50';
+ 				o.depends('governor' + index, 'ondemand');
+ 				o.rmempty = false;
++				o.retain = true;
++				o.remove = function() {};
+ 			}
+ 		}
+ 
+--- a/applications/luci-app-cpufreq/po/templates/cpufreq.pot
++++ b/applications/luci-app-cpufreq/po/templates/cpufreq.pot
+@@ -1,68 +1,86 @@
+ msgid ""
+ msgstr "Content-Type: text/plain; charset=UTF-8"
+ 
+-#: applications/luci-app-cpufreq/htdocs/luci-static/resources/view/cpufreq.js:49
+ msgid "<h4>Apply for CPU %s.</h4>"
+ msgstr ""
+ 
+-#: applications/luci-app-cpufreq/root/usr/share/luci/menu.d/luci-app-cpufreq.json:3
+ msgid "CPU Freq"
+ msgstr ""
+ 
+-#: applications/luci-app-cpufreq/htdocs/luci-static/resources/view/cpufreq.js:23
+ msgid "CPU Freq Settings"
+ msgstr ""
+ 
+-#: applications/luci-app-cpufreq/htdocs/luci-static/resources/view/cpufreq.js:51
+ msgid "CPU Scaling Governor"
+ msgstr ""
+ 
+-#: applications/luci-app-cpufreq/htdocs/luci-static/resources/view/cpufreq.js:77
+ msgid "CPU Switching Sampling rate"
+ msgstr ""
+ 
+-#: applications/luci-app-cpufreq/htdocs/luci-static/resources/view/cpufreq.js:84
+ msgid "CPU Switching Threshold"
+ msgstr ""
+ 
+-#: applications/luci-app-cpufreq/htdocs/luci-static/resources/view/cpufreq.js:68
++msgid "CPU stays at the selected frequency in this mode."
++msgstr ""
++
++msgid "CPU stays at the selected power-saving frequency."
++msgstr ""
++
++msgid "Configure CPU scaling governor and operating frequencies."
++msgstr ""
++
+ msgid "Expecting: %s"
+ msgstr ""
+ 
+-#: applications/luci-app-cpufreq/root/usr/share/rpcd/acl.d/luci-app-cpufreq.json:3
+ msgid "Grant access to CPUFreq configuration"
+ msgstr ""
+ 
+-#: applications/luci-app-cpufreq/htdocs/luci-static/resources/view/cpufreq.js:85
+ msgid "Kernel make a decision on whether it should increase the frequency (%)"
+ msgstr ""
+ 
+-#: applications/luci-app-cpufreq/htdocs/luci-static/resources/view/cpufreq.js:72
++msgid "Locked CPU Frequency"
++msgstr ""
++
++msgid "Lower frequency bound during idle or light load."
++msgstr ""
++
+ msgid "Max CPU Freq cannot be lower than Min CPU Freq."
+ msgstr ""
+ 
+-#: applications/luci-app-cpufreq/htdocs/luci-static/resources/view/cpufreq.js:61
+-msgid "Max Turbo Boost CPU Freq"
++msgid "Maximum Scaling Frequency"
+ msgstr ""
+ 
+-#: applications/luci-app-cpufreq/htdocs/luci-static/resources/view/cpufreq.js:56
+-msgid "Min Idle CPU Freq"
++msgid "Minimum Idle Frequency"
+ msgstr ""
+ 
+-#: applications/luci-app-cpufreq/htdocs/luci-static/resources/view/cpufreq.js:24
+-msgid "Set CPU Scaling Governor to Max Performance or Balance Mode"
++msgid "Power-Saving CPU Frequency"
+ msgstr ""
+ 
+-#: applications/luci-app-cpufreq/htdocs/luci-static/resources/view/cpufreq.js:78
+-msgid ""
+-"The sampling rate determines how frequently the governor checks to tune the "
+-"CPU (ms)"
++msgid "The sampling rate determines how frequently the governor checks to tune the CPU (ms)"
+ msgstr ""
+ 
+-#: applications/luci-app-cpufreq/htdocs/luci-static/resources/view/cpufreq.js:35
+ msgid "Unsupported device!"
+ msgstr ""
+ 
+-#: applications/luci-app-cpufreq/htdocs/luci-static/resources/view/cpufreq.js:36
++msgid "Upper frequency bound under load."
++msgstr ""
++
+ msgid "Your device/kernel does not support CPU frequency scaling."
+ msgstr ""
++
++msgid "conservative (Stepwise dynamic scaling)"
++msgstr ""
++
++msgid "ondemand (Threshold-triggered scaling)"
++msgstr ""
++
++msgid "performance (Lock target frequency)"
++msgstr ""
++
++msgid "powersave (Lock power-saving frequency)"
++msgstr ""
++
++msgid "schedutil (Load-guided dynamic scaling)"
++msgstr ""
++
++msgid "userspace (Fixed manual frequency)"
++msgstr ""
+--- a/applications/luci-app-cpufreq/po/zh_Hans/cpufreq.po
++++ b/applications/luci-app-cpufreq/po/zh_Hans/cpufreq.po
+@@ -1,75 +1,94 @@
+ msgid ""
+ msgstr ""
+ "Content-Type: text/plain; charset=UTF-8\n"
+-"Project-Id-Version: PACKAGE VERSION\n"
+-"Last-Translator: Automatically generated\n"
+-"Language-Team: none\n"
+-"Language: zh-Hans\n"
++"Project-Id-Version: luci-app-cpufreq\n"
++"PO-Revision-Date: 2026-11-14 21:15+0800\n"
++"Last-Translator: grislux55 <jebchou.hg@gmail.com>\n"
++"Language-Team: Chinese (Simplified)\n"
++"Language: zh_Hans\n"
+ "MIME-Version: 1.0\n"
+ "Content-Transfer-Encoding: 8bit\n"
+ 
+-#: applications/luci-app-cpufreq/htdocs/luci-static/resources/view/cpufreq.js:49
+ msgid "<h4>Apply for CPU %s.</h4>"
+-msgstr "<h4>应用于 CPU %s。</h4>"
++msgstr "<h4>作用于 CPU %s</h4>"
+ 
+-#: applications/luci-app-cpufreq/root/usr/share/luci/menu.d/luci-app-cpufreq.json:3
+ msgid "CPU Freq"
+-msgstr "CPU 性能优化调节"
++msgstr "CPU 性能调节"
+ 
+-#: applications/luci-app-cpufreq/htdocs/luci-static/resources/view/cpufreq.js:23
+ msgid "CPU Freq Settings"
+-msgstr "CPU 性能优化调节设置"
++msgstr "CPU 性能调节"
+ 
+-#: applications/luci-app-cpufreq/htdocs/luci-static/resources/view/cpufreq.js:51
+ msgid "CPU Scaling Governor"
+ msgstr "CPU 工作模式"
+ 
+-#: applications/luci-app-cpufreq/htdocs/luci-static/resources/view/cpufreq.js:77
+ msgid "CPU Switching Sampling rate"
+-msgstr "CPU 切换周期"
++msgstr "采样周期倍率"
+ 
+-#: applications/luci-app-cpufreq/htdocs/luci-static/resources/view/cpufreq.js:84
+ msgid "CPU Switching Threshold"
+-msgstr "CPU 切换频率触发阈值"
++msgstr "升频负载阈值"
++
++msgid "CPU stays at the selected frequency in this mode."
++msgstr "当前模式下 CPU 固定运行在所选频率。"
++
++msgid "CPU stays at the selected power-saving frequency."
++msgstr "省电模式下 CPU 固定运行在所选频率。"
++
++msgid "Configure CPU scaling governor and operating frequencies."
++msgstr "配置 CPU 工作模式与运行频率。"
+ 
+-#: applications/luci-app-cpufreq/htdocs/luci-static/resources/view/cpufreq.js:68
+ msgid "Expecting: %s"
+ msgstr "请输入：%s"
+ 
+-#: applications/luci-app-cpufreq/root/usr/share/rpcd/acl.d/luci-app-cpufreq.json:3
+ msgid "Grant access to CPUFreq configuration"
+-msgstr "授予访问 CPUFreq 配置的权限"
++msgstr "授予访问 CPU 调频配置的权限"
+ 
+-#: applications/luci-app-cpufreq/htdocs/luci-static/resources/view/cpufreq.js:85
+ msgid "Kernel make a decision on whether it should increase the frequency (%)"
+-msgstr "当 CPU 占用率超过 (%) 的情况下触发内核切换频率"
++msgstr "触发升频的 CPU 占用率百分比（%）。"
++
++msgid "Locked CPU Frequency"
++msgstr "锁定运行频率"
++
++msgid "Lower frequency bound during idle or light load."
++msgstr "空闲或轻载时的运行频率下限。"
+ 
+-#: applications/luci-app-cpufreq/htdocs/luci-static/resources/view/cpufreq.js:72
+ msgid "Max CPU Freq cannot be lower than Min CPU Freq."
+-msgstr "最大 CPU 频率不能低于最小 CPU 频率。"
++msgstr "最高运行频率需高于或等于待机最低频率。"
+ 
+-#: applications/luci-app-cpufreq/htdocs/luci-static/resources/view/cpufreq.js:61
+-msgid "Max Turbo Boost CPU Freq"
+-msgstr "最大 Turbo Boost CPU 频率"
++msgid "Maximum Scaling Frequency"
++msgstr "最高运行频率"
+ 
+-#: applications/luci-app-cpufreq/htdocs/luci-static/resources/view/cpufreq.js:56
+-msgid "Min Idle CPU Freq"
+-msgstr "待机 CPU 最小频率"
++msgid "Minimum Idle Frequency"
++msgstr "待机最低频率"
+ 
+-#: applications/luci-app-cpufreq/htdocs/luci-static/resources/view/cpufreq.js:24
+-msgid "Set CPU Scaling Governor to Max Performance or Balance Mode"
+-msgstr "设置路由器的 CPU 性能模式（高性能/均衡省电）"
++msgid "Power-Saving CPU Frequency"
++msgstr "省电运行频率"
+ 
+-#: applications/luci-app-cpufreq/htdocs/luci-static/resources/view/cpufreq.js:78
+-msgid ""
+-"The sampling rate determines how frequently the governor checks to tune the "
+-"CPU (ms)"
+-msgstr "CPU 检查切换的周期 (ms)。注意：过于频繁的切换频率会引起网络延迟抖动"
++msgid "The sampling rate determines how frequently the governor checks to tune the CPU (ms)"
++msgstr "ondemand 模式下的降频采样间隔倍率。"
+ 
+-#: applications/luci-app-cpufreq/htdocs/luci-static/resources/view/cpufreq.js:35
+ msgid "Unsupported device!"
+-msgstr "不支持的设备！"
++msgstr "当前设备暂未启用调频接口"
++
++msgid "Upper frequency bound under load."
++msgstr "高负载时的运行频率上限。"
+ 
+-#: applications/luci-app-cpufreq/htdocs/luci-static/resources/view/cpufreq.js:36
+ msgid "Your device/kernel does not support CPU frequency scaling."
+-msgstr "您的 设备/内核 不支持 CPU 动态调频。"
++msgstr "内核未暴露可用的 cpufreq 调频策略。"
++
++msgid "conservative (Stepwise dynamic scaling)"
++msgstr "conservative（渐进动态调频）"
++
++msgid "ondemand (Threshold-triggered scaling)"
++msgstr "ondemand（按占用阈值调频）"
++
++msgid "performance (Lock target frequency)"
++msgstr "performance（锁定目标频率）"
++
++msgid "powersave (Lock power-saving frequency)"
++msgstr "powersave（锁定省电频率）"
++
++msgid "schedutil (Load-guided dynamic scaling)"
++msgstr "schedutil（按负载动态调频）"
++
++msgid "userspace (Fixed manual frequency)"
++msgstr "userspace（手动指定频率）"
