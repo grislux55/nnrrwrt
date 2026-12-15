@@ -148,7 +148,7 @@ ports:
  	}
  
  	if (test_bit(AIROHA_DEV_F_PON, &dev->flags)) {
-@@ -2972,9 +2980,17 @@
+@@ -2972,9 +2980,18 @@
  {
  	struct airoha_gdm_dev *dev = netdev_priv(netdev);
  	struct airoha_gdm_port *port = dev->port;
@@ -156,6 +156,7 @@ ports:
 +
 +	if (lpbk) {
 +		netdev->features &= ~NETIF_F_LOOPBACK;
++		netdev->wanted_features &= ~NETIF_F_LOOPBACK;
 +		if (dev->pcs)
 +			airoha_pcs_set_loopback(dev->pcs, false);
 +	}
