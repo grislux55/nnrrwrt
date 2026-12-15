@@ -1,0 +1,33 @@
+From: NNRRWrt <dev@nnrrwrt.local>
+Subject: [PATCH] net: airoha: allow LAN GDM3/GDM4 HW QoS on QDMA0 when GDM2 is WAN
+
+When GDM2 (e.g. pon0) owns WAN/QDMA1, GDM3/GDM4 ports (lan1/lan5) operate
+as LAN ports on QDMA0 using their dedicated QDMA0 channels (11/12) for both
+CPU TX and PPE downlink forwarding. Keep them on QDMA0 instead of failing
+tc htb offload with -EBUSY while attempting GDM2 loopback migration.
+
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -4744,13 +4744,20 @@
+ 
+ 	wan_dev = airoha_get_wan_gdm_dev(eth);
+ 	if (wan_dev) {
++		if (wan_dev->port->id == AIROHA_GDM2_IDX) {
++			/* GDM2 owns WAN/QDMA1 (e.g. PON). Keep LAN GDM3/4 on
++			 * QDMA0 so tc htb/ets shapes its native LAN channel
++			 * without disturbing GDM2.
++			 */
++			mutex_unlock(&flow_offload_mutex);
++			return 0;
++		}
+ 		if (rcu_access_pointer(wan_dev->xdp_prog)) {
+ 			NL_SET_ERR_MSG_MOD(extack,
+ 					   "cannot migrate WAN device with XDP attached");
+ 			goto error_unlock;
+ 		}
+-		if (test_bit(AIROHA_DEV_F_TX_QOS, &wan_dev->flags) ||
+-		    wan_dev->port->id == AIROHA_GDM2_IDX) {
++		if (test_bit(AIROHA_DEV_F_TX_QOS, &wan_dev->flags)) {
+ 			NL_SET_ERR_MSG_MOD(extack,
+ 					   "QoS configured for WAN device");
+ 			goto error_unlock;
