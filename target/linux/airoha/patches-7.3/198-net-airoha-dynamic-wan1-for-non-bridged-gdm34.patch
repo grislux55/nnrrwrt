@@ -1,0 +1,324 @@
+From: NNRRWrt <dev@nnrrwrt.local>
+Subject: [PATCH] net: airoha: program dynamic FE WAN1 and WAN MAC range for non-bridged GDM3/GDM4
+
+On PON-capable AN7581 boards (such as Nokia XG-040G-MD), GDM2 (pon0) holds
+the static AIROHA_DEV_F_WAN role and owns REG_FE_WAN_PORT WAN0 (0x02).
+When an Ethernet/SFP port on GDM3 or GDM4 (such as the 2.5G lan1 port or
+lan5 SFP port) is removed from the LAN bridge and used as a routed/PPPoE
+WAN interface:
+
+1. REG_FE_WAN_PORT keeps WAN1_EN=0, so GDM3/GDM4 stays bound to the LAN
+   MAC register bank instead of REG_FE_WAN_MAC_H, preventing independent
+   WAN MAC cloning (-EINVAL against eth0) and breaking WAN-domain PPE
+   classification when cloned or paired with pon0.
+2. br_if.c fires NETDEV_CHANGEUPPER before clearing IFF_BRIDGE_PORT on
+   bridge unenslavement, so checking netif_is_bridge_port() misses live
+   nomaster transitions until the next link flap.
+3. airoha_fe_collect_upper_mac() walks upper macvlan/vlan devices across
+   network namespaces, allowing container/netns macvlans on a physical
+   port to overwrite the host REG_FE_WAN_MAC_H or REG_FE_LAN_MAC_H and
+   break host hardware offload (falling back to L2B).
+
+Track a separate AIROHA_DEV_F_WAN1 flag for non-bridged GDM3/GDM4 devices
+whenever GDM2 owns WAN0, without altering AIROHA_DEV_F_WAN (so QDMA0,
+egress PSE port selection, and GDM2 loopback boards remain unaffected):
+
+- Program REG_FE_WAN_PORT WAN1_EN | WAN1 with the port's FE source port
+  while preserving WAN0 (GDM2), checking netdev_master_upper_dev_get_rcu()
+  so live master/nomaster bridge transitions take effect immediately.
+- Route MAC OUI validation and REG_FE_WAN_MAC_H / REG_FE_LAN_MAC_H syncing
+  for AIROHA_DEV_F_WAN1 devices into the WAN MAC register bank, preferring
+  running WAN devices over idle peers so cloning a WAN MAC on lan1 while
+  pon0 is down succeeds and leaves eth0/br-lan LAN MAC intact.
+- Restrict upper-device MAC collection to the same network namespace as
+  the physical GDM netdev.
+
+Signed-off-by: NNRRWrt <dev@nnrrwrt.local>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.h	2026-12-15 10:24:00.240979349 +0800
++++ b/drivers/net/ethernet/airoha/airoha_eth.h	2026-12-15 10:24:00.236147903 +0800
+@@ -663,6 +663,7 @@
+ 	AIROHA_DEV_F_TX_QOS,
+ 	AIROHA_DEV_F_PON,
+ 	AIROHA_DEV_F_LOOPBACK,
++	AIROHA_DEV_F_WAN1,
+ };
+ 
+ #define AIROHA_PON_QDMA_GEM_MASK	GENMASK(15, 0)
+@@ -899,6 +900,12 @@
+ 	return !test_bit(AIROHA_DEV_F_WAN, &dev->flags);
+ }
+ 
++static inline bool airoha_dev_uses_wan_mac(struct airoha_gdm_dev *dev)
++{
++	return !airoha_is_lan_gdm_dev(dev) ||
++	       test_bit(AIROHA_DEV_F_WAN1, &dev->flags);
++}
++
+ static inline bool airoha_is_7581(struct airoha_eth *eth)
+ {
+ 	return eth->soc->version == 0x7581;
+--- a/drivers/net/ethernet/airoha/airoha_eth.c	2026-12-15 10:24:00.241391722 +0800
++++ b/drivers/net/ethernet/airoha/airoha_eth.c	2026-12-15 10:24:00.237801390 +0800
+@@ -116,10 +116,108 @@
+ 	airoha_qdma_set_irqmask(irq_bank, index, mask, 0);
+ }
+ 
++static struct airoha_gdm_dev *airoha_get_wan_gdm_dev(struct airoha_eth *eth);
+ static void airoha_fe_sync_mac_range(struct airoha_eth *eth, bool is_lan);
+ 
++static bool airoha_dev_is_bridge_port(struct net_device *netdev)
++{
++	struct net_device *master;
++	bool bridged;
++
++	rcu_read_lock();
++	master = netdev_master_upper_dev_get_rcu(netdev);
++	bridged = master && netif_is_bridge_master(master);
++	rcu_read_unlock();
++
++	return bridged;
++}
++
++static bool airoha_fe_sync_wan1_port(struct airoha_eth *eth,
++				     struct airoha_gdm_dev *target)
++{
++	struct airoha_gdm_dev *wan_dev, *wan1_dev = NULL;
++	bool changed = false;
++	int i, src_port;
++
++	wan_dev = airoha_get_wan_gdm_dev(eth);
++	if (!wan_dev || wan_dev->port->id != AIROHA_GDM2_IDX)
++		return false;
++
++	for (i = 0; i < ARRAY_SIZE(eth->ports); i++) {
++		struct airoha_gdm_port *port = eth->ports[i];
++		int j;
++
++		if (!port || (port->id != AIROHA_GDM3_IDX &&
++			      port->id != AIROHA_GDM4_IDX))
++			continue;
++
++		for (j = 0; j < ARRAY_SIZE(port->devs); j++) {
++			struct airoha_gdm_dev *dev = port->devs[j];
++			struct net_device *netdev;
++
++			if (!dev || !airoha_is_lan_gdm_dev(dev))
++				continue;
++
++			netdev = netdev_from_priv(dev);
++			if (netdev->reg_state != NETREG_REGISTERED ||
++			    airoha_dev_is_bridge_port(netdev))
++				continue;
++
++			if (!netif_running(netdev) && dev != target &&
++			    !test_bit(AIROHA_DEV_F_WAN1, &dev->flags))
++				continue;
++
++			if (!wan1_dev || dev == target ||
++			    (netif_running(netdev) &&
++			     !netif_running(netdev_from_priv(wan1_dev))))
++				wan1_dev = dev;
++		}
++	}
++
++	for (i = 0; i < ARRAY_SIZE(eth->ports); i++) {
++		struct airoha_gdm_port *port = eth->ports[i];
++		int j;
++
++		if (!port || (port->id != AIROHA_GDM3_IDX &&
++			      port->id != AIROHA_GDM4_IDX))
++			continue;
++
++		for (j = 0; j < ARRAY_SIZE(port->devs); j++) {
++			struct airoha_gdm_dev *dev = port->devs[j];
++
++			if (!dev || !airoha_is_lan_gdm_dev(dev))
++				continue;
++
++			if (dev == wan1_dev) {
++				if (!test_and_set_bit(AIROHA_DEV_F_WAN1,
++						      &dev->flags))
++					changed = true;
++			} else if (test_and_clear_bit(AIROHA_DEV_F_WAN1,
++						      &dev->flags)) {
++				changed = true;
++			}
++		}
++	}
++
++	if (wan1_dev) {
++		src_port = eth->soc->ops.get_sport(wan1_dev->port,
++						   wan1_dev->nbq);
++		if (src_port >= 0) {
++			airoha_fe_rmw(eth, REG_FE_WAN_PORT,
++				      WAN1_EN_MASK | WAN1_MASK,
++				      WAN1_EN_MASK |
++				      FIELD_PREP(WAN1_MASK, src_port));
++			return changed;
++		}
++	}
++
++	airoha_fe_clear(eth, REG_FE_WAN_PORT, WAN1_EN_MASK | WAN1_MASK);
++	return changed;
++}
++
+ static int airoha_set_macaddr(struct airoha_gdm_dev *dev, const u8 *addr)
+ {
++	bool is_lan = !airoha_dev_uses_wan_mac(dev);
+ 	u8 ref_addr[ETH_ALEN] __aligned(2);
+ 	struct airoha_eth *eth = dev->eth;
+ 	u32 reg, val, lmin, lmax;
+@@ -144,14 +242,16 @@
+ 			if (!iter_dev || iter_dev == dev)
+ 				continue;
+ 
+-			if (airoha_is_lan_gdm_dev(iter_dev) !=
+-			    airoha_is_lan_gdm_dev(dev))
++			if ((!airoha_dev_uses_wan_mac(iter_dev)) != is_lan)
+ 				continue;
+ 
+ 			netdev = netdev_from_priv(iter_dev);
+ 			if (netdev->reg_state != NETREG_REGISTERED)
+ 				continue;
+ 
++			if (!is_lan && !netif_running(netdev))
++				continue;
++
+ 			ether_addr_copy(ref_addr, netdev->dev_addr);
+ 			val = (netdev->dev_addr[3] << 16) |
+ 			      (netdev->dev_addr[4] << 8) | netdev->dev_addr[5];
+@@ -178,7 +278,7 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	reg = airoha_is_lan_gdm_dev(dev) ? REG_FE_LAN_MAC_H : REG_FE_WAN_MAC_H;
++	reg = is_lan ? REG_FE_LAN_MAC_H : REG_FE_WAN_MAC_H;
+ 	val = (addr[0] << 16) | (addr[1] << 8) | addr[2];
+ 	airoha_fe_wr(eth, reg, val);
+ 
+@@ -189,7 +289,7 @@
+ 
+ 	if (netdev_from_priv(dev)->reg_state == NETREG_REGISTERED &&
+ 	    ether_addr_equal(netdev_from_priv(dev)->dev_addr, addr))
+-		airoha_fe_sync_mac_range(eth, airoha_is_lan_gdm_dev(dev));
++		airoha_fe_sync_mac_range(eth, is_lan);
+ 
+ 	return 0;
+ }
+@@ -197,6 +297,7 @@
+ #define AIROHA_FE_MAC_RANGE_MAX_SPAN	16
+ 
+ struct airoha_fe_mac_walk_ctx {
++	const struct net *phys_net;
+ 	const u8 *phys_addr;
+ 	const char *preferred_wan;
+ 	u8 ref_addr[ETH_ALEN] __aligned(2);
+@@ -281,6 +382,9 @@
+ 	const char *preferred_wan = ctx->is_lan ? NULL : ctx->preferred_wan;
+ 	u32 low, new_min, new_max;
+ 
++	if (!net_eq(dev_net(upper), ctx->phys_net))
++		return 0;
++
+ 	if (!airoha_is_mac_sync_upper(upper, preferred_wan))
+ 		return 0;
+ 
+@@ -337,7 +441,7 @@
+ 	struct airoha_fe_mac_walk_ctx upper_ctx = {};
+ 	u8 phys_ref[ETH_ALEN] __aligned(2);
+ 	u32 phys_lmin = 0, phys_lmax = 0;
+-	bool phys_found = false;
++	bool phys_found = false, phys_running = false;
+ 	const u8 *use_oui;
+ 	unsigned long flags;
+ 	u32 reg, lmin, lmax;
+@@ -365,7 +469,7 @@
+ 			u32 low;
+ 
+ 			if (!iter_dev ||
+-			    airoha_is_lan_gdm_dev(iter_dev) != is_lan)
++			    (!airoha_dev_uses_wan_mac(iter_dev)) != is_lan)
+ 				continue;
+ 
+ 			netdev = netdev_from_priv(iter_dev);
+@@ -373,16 +477,21 @@
+ 				continue;
+ 
+ 			if (is_valid_ether_addr(netdev->dev_addr)) {
++				bool dev_running = netif_running(netdev);
++
+ 				low = (netdev->dev_addr[3] << 16) |
+ 				      (netdev->dev_addr[4] << 8) |
+ 				      netdev->dev_addr[5];
+-				if (!phys_found) {
++				if (!phys_found ||
++				    (!is_lan && dev_running && !phys_running)) {
+ 					ether_addr_copy(phys_ref,
+ 							netdev->dev_addr);
+ 					phys_lmin = low;
+ 					phys_lmax = low;
+ 					phys_found = true;
+-				} else if (!memcmp(phys_ref, netdev->dev_addr,
++					phys_running = dev_running;
++				} else if ((is_lan || dev_running || !phys_running) &&
++					   !memcmp(phys_ref, netdev->dev_addr,
+ 						   3)) {
+ 					if (low < phys_lmin)
+ 						phys_lmin = low;
+@@ -391,6 +500,7 @@
+ 				}
+ 			}
+ 
++			upper_ctx.phys_net = dev_net(netdev);
+ 			upper_ctx.phys_addr = netdev->dev_addr;
+ 			netdev_walk_all_upper_dev_rcu(netdev,
+ 						      airoha_fe_collect_upper_mac,
+@@ -440,6 +550,11 @@
+ 	bool sync_lan = false, sync_wan = false;
+ 	int i;
+ 
++	if (airoha_fe_sync_wan1_port(eth, NULL)) {
++		sync_lan = true;
++		sync_wan = true;
++	}
++
+ 	rcu_read_lock();
+ 	for (i = 0; i < ARRAY_SIZE(eth->ports); i++) {
+ 		struct airoha_gdm_port *port = eth->ports[i];
+@@ -461,7 +576,7 @@
+ 
+ 			if (event_dev == netdev ||
+ 			    netdev_has_upper_dev_all_rcu(netdev, event_dev)) {
+-				if (airoha_is_lan_gdm_dev(dev))
++				if (!airoha_dev_uses_wan_mac(dev))
+ 					sync_lan = true;
+ 				else
+ 					sync_wan = true;
+@@ -3025,17 +3140,25 @@
+ {
+ 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+ 	struct sockaddr *addr = p;
++	bool wan1_changed;
+ 	int err;
+ 
+ 	err = eth_prepare_mac_addr_change(netdev, p);
+ 	if (err)
+ 		return err;
+ 
++	wan1_changed = airoha_fe_sync_wan1_port(dev->eth, dev);
++
+ 	err = airoha_set_macaddr(dev, addr->sa_data);
+-	if (err)
++	if (err) {
++		if (wan1_changed)
++			airoha_fe_sync_wan1_port(dev->eth, NULL);
+ 		return err;
++	}
+ 
+ 	eth_commit_mac_addr_change(netdev, p);
++	if (wan1_changed)
++		airoha_fe_sync_mac_range(dev->eth, true);
+ 
+ 	return 0;
+ }
