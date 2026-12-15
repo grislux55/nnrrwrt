@@ -1,0 +1,301 @@
+From: NNRRWrt <dev@nnrrwrt.local>
+Subject: [PATCH] net: dsa: airoha: direct single-GRO DSA RX fast-path and zero-memmove TX
+
+Eliminate the two major software-path asymmetries between MT7530 DSA ports
+(lan2/3/4) and direct GDM4 (lan1) on Airoha AN7581/AN7583:
+1. RX: Resolve the DSA user netdev directly in airoha_qdma_rx_process() via
+   dsa_conduit_fast_rx_prepare() so GRO runs once inside airoha_eth NAPI
+   on lan2/3/4, eliminating the guaranteed-miss eth0 GRO pass, ETH_P_XDSA
+   re-dispatch, duplicate eth_type_trans(), and gro_cells second NAPI poll.
+   Automatically falls back to ETH_P_XDSA when conduit packet taps (e.g.
+   tcpdump -i eth0), PTP RX timestamping, or VLAN PVID untagging apply.
+2. TX: Encode DSA ports 0..7 x 4 CPUs bijectively across the 32 TX rings
+   and set ds->oob_tx_tag on EN7581/AN7583 MT7530 so mtk_tag_xmit() and
+   airoha_get_dsa_tag() skip the redundant 4-byte tag push + 12-byte MAC
+   memmove + skb_cow_head + reverse memmove + pull on untagged Ethernet II
+   frames while preserving VLAN, 802.3 LLC, HSR, and HTB offload paths.
+
+--- a/include/net/dsa.h
++++ b/include/net/dsa.h
+@@ -430,6 +430,12 @@
+ 	 */
+ 	u32			assisted_learning_on_cpu_port:1;
+ 
++	/* Switch conduit extracts TX destination port out-of-band
++	 * (e.g. via skb queue mapping into DMA descriptor SP_TAG),
++	 * avoiding in-band tag push/memmove/pull on untagged frames.
++	 */
++	u32			oob_tx_tag:1;
++
+ 	/* In case vlan_filtering_is_global is set, the VLAN awareness state
+ 	 * should be retrieved from here and not from the per-port settings.
+ 	 */
+@@ -1407,11 +1413,19 @@
+ 
+ #if IS_ENABLED(CONFIG_NET_DSA)
+ bool dsa_user_dev_check(const struct net_device *dev);
++bool dsa_conduit_fast_rx_prepare(struct net_device *conduit,
++				 struct sk_buff *skb, unsigned int port);
+ #else
+ static inline bool dsa_user_dev_check(const struct net_device *dev)
+ {
+ 	return false;
+ }
++static inline bool dsa_conduit_fast_rx_prepare(struct net_device *conduit,
++					       struct sk_buff *skb,
++					       unsigned int port)
++{
++	return false;
++}
+ #endif
+ 
+ netdev_tx_t dsa_enqueue_skb(struct sk_buff *skb, struct net_device *dev);
+--- a/net/dsa/tag.c
++++ b/net/dsa/tag.c
+@@ -125,6 +125,40 @@
+ 	return 0;
+ }
+ 
++
++bool dsa_conduit_fast_rx_prepare(struct net_device *conduit,
++				 struct sk_buff *skb, unsigned int port)
++{
++	struct dsa_port *cpu_dp = conduit->dsa_ptr;
++	struct net_device *user_dev;
++	const struct ethhdr *eth;
++
++	if (unlikely(!cpu_dp || skb->len < ETH_HLEN ||
++		     !list_empty(&conduit->ptype_all) ||
++		     cpu_dp->ds->ops->port_rxtstamp))
++		return false;
++
++	eth = (const struct ethhdr *)skb->data;
++	if (unlikely((eth->h_proto == htons(ETH_P_8021Q) ||
++		      eth->h_proto == htons(ETH_P_8021AD)) &&
++		     (cpu_dp->ds->untag_bridge_pvid ||
++		      cpu_dp->ds->untag_vlan_aware_bridge_pvid)))
++		return false;
++
++	user_dev = dsa_conduit_find_user(conduit, 0, port);
++	if (unlikely(!user_dev || !(user_dev->flags & IFF_UP) ||
++		     !dsa_user_dev_check(user_dev)))
++		return false;
++
++	dev_sw_netstats_rx_add(user_dev, skb->len);
++	skb->dev = user_dev;
++	skb->protocol = eth_type_trans(skb, user_dev);
++	dsa_default_offload_fwd_mark(skb);
++	skb_record_rx_queue(skb, 0);
++	return true;
++}
++EXPORT_SYMBOL_GPL(dsa_conduit_fast_rx_prepare);
++
+ struct packet_type dsa_pack_type __read_mostly = {
+ 	.type	= cpu_to_be16(ETH_P_XDSA),
+ 	.func	= dsa_switch_rcv,
+--- a/net/dsa/tag_mtk.c
++++ b/net/dsa/tag_mtk.c
+@@ -24,6 +24,8 @@
+ 				    struct net_device *dev)
+ {
+ 	struct dsa_port *dp = dsa_user_to_port(dev);
++	struct net_device *conduit = dsa_user_to_conduit(dev);
++	u8 pmask = dsa_xmit_port_mask(skb, dev);
+ 	u8 xmit_tpid;
+ 	u8 *mtk_tag;
+ 
+@@ -36,6 +38,18 @@
+ 	 */
+ 	eth_skb_pad(skb);
+ 
++	/* On conduits carrying SP_TAG out-of-band in the TX DMA descriptor,
++	 * skip the redundant 4-byte tag push + 12-byte MAC memmove for
++	 * standard single-port Ethernet II frames.
++	 */
++	if (likely(dp->ds->oob_tx_tag &&
++		   skb->protocol != htons(ETH_P_8021Q) &&
++		   skb->protocol != htons(ETH_P_8021AD) &&
++		   pmask == BIT(dp->index) && dp->index < 8 &&
++		   conduit->real_num_tx_queues <= 32 &&
++		   be16_to_cpu(eth_hdr(skb)->h_proto) >= ETH_P_802_3_MIN))
++		return skb;
++
+ 	/* Build the special tag after the MAC Source Address. If VLAN header
+ 	 * is present, it's required that VLAN header and special tag is
+ 	 * being combined. Only in this way we can allow the switch can parse
+--- a/drivers/net/dsa/mt7530.c
++++ b/drivers/net/dsa/mt7530.c
+@@ -2735,9 +2735,11 @@
+ 	mt7530_set(priv, MT753X_AGC, LOCAL_EN);
+ 
+ 	/* Enable Special Tag for rx frames */
+-	if (priv->id == ID_EN7581 || priv->id == ID_AN7583)
++	if (priv->id == ID_EN7581 || priv->id == ID_AN7583) {
+ 		mt7530_write(priv, MT753X_CPORT_SPTAG_CFG,
+ 			     CPORT_SW2FE_STAG_EN | CPORT_FE2SW_STAG_EN);
++		ds->oob_tx_tag = 1;
++	}
+ 
+ 	/* Flush the FDB table */
+ 	ret = mt7530_fdb_cmd(priv, MT7530_FDB_FLUSH, NULL);
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -1222,10 +1222,7 @@
+ 			skb_reserve(q->skb, rx_headroom);
+ 			__skb_put(q->skb, len);
+ 			skb_mark_for_recycle(q->skb);
+-			q->skb->dev = netdev;
+-			q->skb->protocol = eth_type_trans(q->skb, netdev);
+ 			q->skb->ip_summed = CHECKSUM_UNNECESSARY;
+-			skb_record_rx_queue(q->skb, qid);
+ 		} else { /* scattered frame */
+ 			struct skb_shared_info *shinfo = skb_shinfo(q->skb);
+ 			int nr_frags = shinfo->nr_frags;
+@@ -1241,45 +1238,58 @@
+ 		if (FIELD_GET(QDMA_DESC_MORE_MASK, desc_ctrl))
+ 			continue;
+ 
+-		if (netdev_uses_dsa(netdev)) {
+-			struct airoha_gdm_port *port = dev->port;
++		{
++			bool dsa_fast = false;
+ 
+-			/* PPE module requires untagged packets to work
+-			 * properly and it provides DSA port index via the
+-			 * DMA descriptor. Report DSA tag to the DSA stack
+-			 * via skb dst info.
+-			 */
+-			u32 msg0 = le32_to_cpu(READ_ONCE(desc->msg0));
+-			u32 sptag = FIELD_GET(QDMA_ETH_RXMSG_SPTAG, msg0);
+-
+-			if (sptag < ARRAY_SIZE(port->dsa_meta) &&
+-			    port->dsa_meta[sptag])
+-				skb_dst_set_noref(q->skb,
+-						  &port->dsa_meta[sptag]->dst);
+-		}
+-
+-		msg1 = le32_to_cpu(READ_ONCE(desc->msg1));
+-		hash = FIELD_GET(AIROHA_RXD4_FOE_ENTRY, msg1);
+-		if (hash != AIROHA_RXD4_FOE_ENTRY)
+-			skb_set_hash(q->skb, jhash_1word(hash, 0),
+-				     PKT_HASH_TYPE_L4);
+-
+-		reason = FIELD_GET(AIROHA_RXD4_PPE_CPU_REASON, msg1);
+-		if (reason == PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED)
+-			airoha_ppe_check_skb(&eth->ppe->dev, q->skb, hash,
+-					     false);
+-
+-		done++;
+-		q->rx_dim_bytes += q->skb->len;
+-		if (test_bit(AIROHA_DEV_F_PON, &dev->flags)) {
+-			u8 channel = FIELD_GET(QDMA_ETH_RXMSG_CHANNEL_MASK, msg0);
+-
+-			atomic64_inc(&dev->pon_stats.rx_data_packets);
+-			atomic64_inc(&dev->pon_stats.rx_packets_delivered);
+-			atomic64_inc(&dev->pon_stats.rx_channel_packets[channel]);
++			if (netdev_uses_dsa(netdev)) {
++				struct airoha_gdm_port *port = dev->port;
++				u32 sptag = FIELD_GET(QDMA_ETH_RXMSG_SPTAG, msg0);
++
++				rcu_read_lock();
++				dsa_fast = dsa_conduit_fast_rx_prepare(netdev,
++								       q->skb,
++								       sptag);
++				if (unlikely(!dsa_fast)) {
++					rcu_read_unlock();
++					q->skb->dev = netdev;
++					q->skb->protocol = eth_type_trans(q->skb, netdev);
++					skb_record_rx_queue(q->skb, qid);
++					if (sptag < ARRAY_SIZE(port->dsa_meta) &&
++					    port->dsa_meta[sptag])
++						skb_dst_set_noref(q->skb,
++								  &port->dsa_meta[sptag]->dst);
++				}
++			} else {
++				q->skb->dev = netdev;
++				q->skb->protocol = eth_type_trans(q->skb, netdev);
++				skb_record_rx_queue(q->skb, qid);
++			}
++
++			msg1 = le32_to_cpu(READ_ONCE(desc->msg1));
++			hash = FIELD_GET(AIROHA_RXD4_FOE_ENTRY, msg1);
++			if (hash != AIROHA_RXD4_FOE_ENTRY)
++				skb_set_hash(q->skb, jhash_1word(hash, 0),
++					     PKT_HASH_TYPE_L4);
++
++			reason = FIELD_GET(AIROHA_RXD4_PPE_CPU_REASON, msg1);
++			if (reason == PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED)
++				airoha_ppe_check_skb(&eth->ppe->dev, q->skb, hash,
++						     false);
++
++			done++;
++			q->rx_dim_bytes += q->skb->len;
++			if (test_bit(AIROHA_DEV_F_PON, &dev->flags)) {
++				u8 channel = FIELD_GET(QDMA_ETH_RXMSG_CHANNEL_MASK, msg0);
++
++				atomic64_inc(&dev->pon_stats.rx_data_packets);
++				atomic64_inc(&dev->pon_stats.rx_packets_delivered);
++				atomic64_inc(&dev->pon_stats.rx_channel_packets[channel]);
++			}
++			napi_gro_receive(&q->napi, q->skb);
++			if (dsa_fast)
++				rcu_read_unlock();
++			q->skb = NULL;
+ 		}
+-		napi_gro_receive(&q->napi, q->skb);
+-		q->skb = NULL;
+ 		continue;
+ free_frag:
+ 		if (dev && !IS_ERR(dev) && test_bit(AIROHA_DEV_F_PON, &dev->flags))
+@@ -3274,9 +3284,11 @@
+ 	u16 group, slot, queue;
+ 
+ 	if (is_dsa) {
+-		group = (dsa_port >= 0 ? dsa_port : 0) %
+-			AIROHA_DEFAULT_QOS_CHANNELS;
+-		slot = cpu & 3;
++		int p = dsa_port >= 0 ? dsa_port : 0;
++
++		group = p % AIROHA_DEFAULT_QOS_CHANNELS;
++		slot = ((p >= AIROHA_DEFAULT_QOS_CHANNELS && p < 8) ? 4 : 0) +
++		       (cpu & 3);
+ 	} else if (port_id == AIROHA_GDM4_IDX) {
+ 		group = 1;
+ 		slot = (nbq & 1) * 4 + (cpu & 3);
+@@ -3316,11 +3328,24 @@
+ 	if (dev->dsa_ptr->tag_ops->proto != DSA_TAG_PROTO_MTK)
+ 		return 0;
+ 
++	ehdr = (struct ethhdr *)skb->data;
++	tag = be16_to_cpu(ehdr->h_proto);
++	if (likely(tag >= ETH_P_802_3_MIN)) {
++		u16 qmap = skb_get_queue_mapping(skb);
++
++		if (likely(qmap < AIROHA_NUM_TX_RING)) {
++			int dsa_port = (qmap / AIROHA_NUM_QOS_QUEUES) +
++				       ((qmap & 4) ? AIROHA_DEFAULT_QOS_CHANNELS : 0);
++
++			return BIT(dsa_port);
++		}
++		return 0;
++	}
++
+ 	if (skb_cow_head(skb, 0))
+ 		return 0;
+ 
+ 	ehdr = (struct ethhdr *)skb->data;
+-	tag = be16_to_cpu(ehdr->h_proto);
+ 	xmit_tpid = tag >> 8;
+ 
+ 	switch (xmit_tpid) {
+--- a/drivers/net/ethernet/airoha/airoha_hwaccel_kunit.c
++++ b/drivers/net/ethernet/airoha/airoha_hwaccel_kunit.c
+@@ -255,7 +255,7 @@
+ 		r_lan5 = airoha_dev_select_tx_ring(false, -1, 4, 1, cpu, 64);
+ 		r_pon = airoha_dev_select_tx_ring(false, -1, 2, 0, cpu, 64);
+ 
+-		KUNIT_EXPECT_EQ(test, r_lan4, (u16)(0 + cpu));
++		KUNIT_EXPECT_EQ(test, r_lan4, (u16)(4 + cpu));
+ 		KUNIT_EXPECT_EQ(test, r_lan1, (u16)(8 + cpu));
+ 		KUNIT_EXPECT_EQ(test, r_lan5, (u16)(12 + cpu));
+ 		KUNIT_EXPECT_EQ(test, r_lan2, (u16)(16 + cpu));
