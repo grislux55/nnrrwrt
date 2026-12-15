@@ -1,0 +1,143 @@
+From: NNRRWrt <dev@nnrrwrt.local>
+Subject: [PATCH] nft_fullcone: optimize mapping liveness check, dying-tuple GC, and skip non-NAT flows
+
+Reduce spinlock hold time and eliminate unnecessary allocations in
+fullconenat-nft under P2P, QUIC, and high-concurrency UDP workloads:
+
+1. Skip creating fullcone mappings in nf_nat_handle_postrouting() when
+   nf_nat_setup_info() performed an identity (non-translating) SNAT, and
+   skip non-NAT conntrack entries in ct_event_cb() before GFP_ATOMIC
+   allocation and workqueue scheduling.
+2. Return immediately from check_mapping() and check_mapping6() on the
+   first live conntrack entry instead of scanning the entire
+   original_tuple_list while holding fullconenat_lock / fullconenat6_lock
+   (O(N) -> O(1) for multi-peer UDP sockets; unconfirmed tuples inserted
+   at the list head are still pruned first).
+3. Check the external IP before calling check_mapping() in
+   get_mapping_by_ext_port() and get_mapping6_by_ext_port().
+4. Splice dying_tuple_list onto a local list in O(1) inside
+   nf_nat_fullcone_handle_dying_tuples() so dying_tuple_list_lock is
+   released before walking mappings, skip acquiring the mapping locks
+   when empty, and break once the matching tuple is removed.
+
+Signed-off-by: NNRRWrt <dev@nnrrwrt.local>
+---
+--- a/src/nf_nat_fullcone.c	2026-12-15 10:23:24.414873138 +0800
++++ b/src/nf_nat_fullcone.c	2026-12-15 10:23:24.442011040 +0800
+@@ -303,6 +303,7 @@
+ void nf_nat_fullcone_handle_dying_tuples(void)
+ {
+ 	struct list_head *iter, *tmp, *iter_2, *tmp_2;
++	LIST_HEAD(local_dying);
+ 	struct tuple_list *item;
+ 	struct nf_conntrack_tuple *ct_tuple;
+ 	struct nat_mapping *mapping;
+@@ -312,13 +313,21 @@
+ #if IS_ENABLED(CONFIG_NF_NAT_IPV6) || (IS_ENABLED(CONFIG_IPV6) && LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0))
+ 	struct nat_mapping6 *mapping6;
+ 	union nf_inet_addr *ip6, *ext_ip6;
+-	spin_lock_bh(&fullconenat6_lock);
+ #endif
+ 
+-	spin_lock_bh(&fullconenat_lock);
+ 	spin_lock_bh(&dying_tuple_list_lock);
++	list_splice_init(&dying_tuple_list, &local_dying);
++	spin_unlock_bh(&dying_tuple_list_lock);
+ 
+-	list_for_each_safe(iter, tmp, &dying_tuple_list) {
++	if (list_empty(&local_dying))
++		return;
++
++#if IS_ENABLED(CONFIG_NF_NAT_IPV6) || (IS_ENABLED(CONFIG_IPV6) && LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0))
++	spin_lock_bh(&fullconenat6_lock);
++#endif
++	spin_lock_bh(&fullconenat_lock);
++
++	list_for_each_safe(iter, tmp, &local_dying) {
+ 		item = list_entry(iter, struct tuple_list, list);
+ 
+ 		/* we dont know the conntrack direction for now so we try in both ways. */
+@@ -364,6 +373,7 @@
+ 					list_del(&original_tuple_item->node);
+ 					kfree(original_tuple_item);
+ 					(mapping6->refer_count)--;
++					break;
+ 				}
+ 			}
+ 
+@@ -423,6 +433,7 @@
+ 				list_del(&original_tuple_item->node);
+ 				kfree(original_tuple_item);
+ 				(mapping->refer_count)--;
++				break;
+ 			}
+ 		}
+ 
+@@ -442,7 +453,6 @@
+ 		kfree(item);
+ 	}
+ 
+-	spin_unlock_bh(&dying_tuple_list_lock);
+ 	spin_unlock_bh(&fullconenat_lock);
+ #if IS_ENABLED(CONFIG_NF_NAT_IPV6) || (IS_ENABLED(CONFIG_IPV6) && LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0))
+ 	spin_unlock_bh(&fullconenat6_lock);
+@@ -709,6 +719,7 @@
+ 			ct = nf_ct_tuplehash_to_ctrack(tuple_hash);
+ 			if (likely(ct != NULL))
+ 				nf_ct_put(ct);
++			return 1;
+ 		}
+ 
+ 	}
+@@ -763,6 +774,7 @@
+ 			ct = nf_ct_tuplehash_to_ctrack(tuple_hash);
+ 			if (likely(ct != NULL))
+ 				nf_ct_put(ct);
++			return 1;
+ 		}
+ 
+ 	}
+@@ -794,8 +806,8 @@
+ 	struct hlist_node *tmp;
+ 
+ 	hash_for_each_possible_safe(mapping6_table_by_ext_port, p_current, tmp, node_by_ext_port, port) {
+-		if (p_current->port == port && check_mapping6(p_current, net, zone)
+-		    && nf_inet_addr_cmp(&p_current->addr, ext_ip)) {
++		if (p_current->port == port && nf_inet_addr_cmp(&p_current->addr, ext_ip)
++		    && check_mapping6(p_current, net, zone)) {
+ 			return p_current;
+ 		}
+ 	}
+@@ -817,8 +829,8 @@
+ 	struct hlist_node *tmp;
+ 
+ 	hash_for_each_possible_safe(mapping_table_by_ext_port, p_current, tmp, node_by_ext_port, port) {
+-		if (p_current->port == port && check_mapping(p_current, net, zone)
+-		    && p_current->addr == ext_ip) {
++		if (p_current->port == port && p_current->addr == ext_ip
++		    && check_mapping(p_current, net, zone)) {
+ 			return p_current;
+ 		}
+ 	}
+@@ -1486,7 +1498,7 @@
+ 		/* non-UDP packets, bailout */
+ 		goto out;
+ 	}
+-	if (ret != NF_ACCEPT) {
++	if (ret != NF_ACCEPT || !(ct->status & IPS_SRC_NAT)) {
+ 		/* failed SNAT, bailout */
+ 		goto unlock;
+ 	}
+--- a/src/nft_ext_fullcone.c	2026-12-15 10:23:24.414584275 +0800
++++ b/src/nft_ext_fullcone.c	2026-12-15 10:23:24.442179090 +0800
+@@ -87,6 +87,10 @@
+ 		return 0;
+ 	}
+ 
++	if (!(ct->status & IPS_NAT_MASK)) {
++		return 0;
++	}
++
+ 	ct_tuple_original = &(ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple);
+ 
+ 	ct_tuple_reply = &(ct->tuplehash[IP_CT_DIR_REPLY].tuple);
