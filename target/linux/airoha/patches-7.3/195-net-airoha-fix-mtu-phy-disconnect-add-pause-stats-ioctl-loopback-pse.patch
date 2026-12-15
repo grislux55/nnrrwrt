@@ -1,0 +1,438 @@
+From: NNRRWrt <dev@nnrrwrt.local>
+Subject: [PATCH] net: airoha: fix change_mtu PHY disconnect, add pause/stats/ioctl/loopback and GDM4 PSE reserve
+
+Fix the stray phylink_disconnect_phy() left in airoha_dev_change_mtu() by
+patch 050 (which detached EN8811H whenever MTU changed on lan1), double
+GDM4 PSE output queue reservation to 128 pages/queue (32 KiB total, matching
+stock FE initialization), and bring GDM4 netdev feature parity with DSA
+ports:
+- Expose independent TX/RX XFI flow control via airoha_pcs_set_pause() and
+  ethtool get_pauseparam/set_pauseparam.
+- Expose full GDM hardware MIB counters via ethtool -S.
+- Wire ndo_eth_ioctl -> phylink_mii_ioctl for direct MDIO diagnostics.
+- Expose XFI MAC internal hardware loopback (XFI_GIB_CFG BIT(16)) via
+  NETIF_F_LOOPBACK (ethtool -K <dev> loopback on/off) for cableless
+  line-rate testing of lan1/lan5.
+
+--- a/include/linux/pcs/pcs-airoha.h
++++ b/include/linux/pcs/pcs-airoha.h
+@@ -84,4 +84,8 @@
+ int airoha_pcs_pon_get_rx_status(struct phylink_pcs *pcs,
+ 				 struct airoha_pcs_pon_rx_status *status);
+ 
++int airoha_pcs_set_pause(struct phylink_pcs *pcs, bool tx_pause,
++			 bool rx_pause);
++int airoha_pcs_set_loopback(struct phylink_pcs *pcs, bool enable);
++
+ #endif /* __LINUX_PCS_AIROHA_H */
+--- a/drivers/net/pcs/airoha/pcs-airoha.h
++++ b/drivers/net/pcs/airoha/pcs-airoha.h
+@@ -42,6 +42,7 @@
+ #define AIROHA_PCS_XFI_MAC_XFI_GIB_CFG		0x0
+ #define   AIROHA_PCS_XFI_RX_FRAG_LEN		GENMASK(26, 22)
+ #define   AIROHA_PCS_XFI_TX_FRAG_LEN		GENMASK(21, 17)
++#define   AIROHA_PCS_XFI_LPBK_EN		BIT(16)
+ #define   AIROHA_PCS_XFI_IPG_NUM		GENMASK(15, 10)
+ #define   AIROHA_PCS_XFI_TX_FC_EN		BIT(5)
+ #define   AIROHA_PCS_XFI_RX_FC_EN		BIT(4)
+--- a/drivers/net/pcs/airoha/pcs-airoha-common.c
++++ b/drivers/net/pcs/airoha/pcs-airoha-common.c
+@@ -428,6 +428,55 @@
+ }
+ EXPORT_SYMBOL_GPL(airoha_pcs_pon_get_rx_status);
+ 
++int airoha_pcs_set_pause(struct phylink_pcs *pcs, bool tx_pause,
++			 bool rx_pause)
++{
++	struct airoha_pcs_port *port;
++	struct airoha_pcs_priv *priv;
++	struct airoha_pcs_maps *maps;
++	u32 val = 0;
++
++	if (!pcs)
++		return -EINVAL;
++
++	port = to_airoha_pcs_port(pcs);
++	priv = port->priv;
++	maps = &priv->maps[port->index];
++
++	if (tx_pause)
++		val |= AIROHA_PCS_XFI_TX_FC_EN;
++	if (rx_pause)
++		val |= AIROHA_PCS_XFI_RX_FC_EN;
++
++	return regmap_update_bits(maps->pcs_mac, AIROHA_PCS_XFI_MAC_XFI_GIB_CFG,
++				  AIROHA_PCS_XFI_TX_FC_EN |
++				  AIROHA_PCS_XFI_RX_FC_EN, val);
++}
++EXPORT_SYMBOL_GPL(airoha_pcs_set_pause);
++
++int airoha_pcs_set_loopback(struct phylink_pcs *pcs, bool enable)
++{
++	struct airoha_pcs_port *port;
++	struct airoha_pcs_priv *priv;
++	struct airoha_pcs_maps *maps;
++	u32 stop_mask = AIROHA_PCS_XFI_RXMPI_STOP |
++			AIROHA_PCS_XFI_RXMBI_STOP |
++			AIROHA_PCS_XFI_TXMPI_STOP |
++			AIROHA_PCS_XFI_TXMBI_STOP;
++
++	if (!pcs)
++		return -EINVAL;
++
++	port = to_airoha_pcs_port(pcs);
++	priv = port->priv;
++	maps = &priv->maps[port->index];
++
++	return regmap_update_bits(maps->pcs_mac, AIROHA_PCS_XFI_MAC_XFI_GIB_CFG,
++				  AIROHA_PCS_XFI_LPBK_EN | stop_mask,
++				  enable ? AIROHA_PCS_XFI_LPBK_EN : stop_mask);
++}
++EXPORT_SYMBOL_GPL(airoha_pcs_set_loopback);
++
+ static void airoha_pcs_init_usxgmii(struct airoha_pcs_priv *priv, int index)
+ {
+ 	const struct airoha_pcs_match_data *data = priv->data;
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -662,6 +662,7 @@
+ 	AIROHA_DEV_F_WAN,
+ 	AIROHA_DEV_F_TX_QOS,
+ 	AIROHA_DEV_F_PON,
++	AIROHA_DEV_F_LOOPBACK,
+ };
+ 
+ #define AIROHA_PON_QDMA_GEM_MASK	GENMASK(15, 0)
+@@ -737,6 +738,7 @@
+ 
+ 	struct phylink *phylink;
+ 	struct phylink_config phylink_config;
++	struct phylink_pcs *pcs;
+ 
+ 	struct bpf_prog __rcu *xdp_prog;
+ 	struct xdp_rxq_info xdp_rxq[AIROHA_NUM_RX_RING];
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -11,6 +11,7 @@
+ #include <linux/of_net.h>
+ #include <linux/of_reserved_mem.h>
+ #include <linux/pcs/pcs.h>
++#include <linux/pcs/pcs-airoha.h>
+ #include <linux/platform_device.h>
+ #include <linux/slab.h>
+ #if IS_ENABLED(CONFIG_IPV6)
+@@ -782,10 +783,12 @@
+ 							 q, 0);
+ 		}
+ 	}
+-	/* GDM4 */
++	/* GDM4 has only 2 output queues (vs 6 on GDM1); reserve 128 pages/queue
++	 * (32 KiB total, matching stock FE config) to absorb 2.5G bursts.
++	 */
+ 	for (q = 0; q < pse_port_num_queues[FE_PSE_PORT_GDM4]; q++)
+ 		airoha_fe_set_pse_oq_rsv(eth, FE_PSE_PORT_GDM4, q,
+-					 PSE_QUEUE_RSV_PAGES);
++					 PSE_QUEUE_RSV_PAGES * 2);
+ 	/* CDM5 */
+ 	for (q = 0; q < pse_port_num_queues[FE_PSE_PORT_CDM5]; q++)
+ 		airoha_fe_set_pse_oq_rsv(eth, FE_PSE_PORT_CDM5, q,
+@@ -2908,6 +2911,11 @@
+ 		}
+ 
+ 		phylink_start(dev->phylink);
++		if (test_bit(AIROHA_DEV_F_LOOPBACK, &dev->flags) && dev->pcs) {
++			phylink_stop(dev->phylink);
++			airoha_pcs_set_loopback(dev->pcs, true);
++			netif_carrier_on(netdev);
++		}
+ 	}
+ 
+ 	if (test_bit(AIROHA_DEV_F_PON, &dev->flags)) {
+@@ -2972,9 +2980,17 @@
+ {
+ 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+ 	struct airoha_gdm_port *port = dev->port;
++	bool lpbk = test_and_clear_bit(AIROHA_DEV_F_LOOPBACK, &dev->flags);
++
++	if (lpbk) {
++		netdev->features &= ~NETIF_F_LOOPBACK;
++		if (dev->pcs)
++			airoha_pcs_set_loopback(dev->pcs, false);
++	}
+ 
+ 	if (dev->phylink) {
+-		phylink_stop(dev->phylink);
++		if (!lpbk)
++			phylink_stop(dev->phylink);
+ 		phylink_disconnect_phy(dev->phylink);
+ 	}
+ 
+@@ -3249,9 +3265,6 @@
+ 	if (port->users)
+ 		airoha_dev_set_xmit_frame_size(netdev);
+ 
+-	if (dev->phylink)
+-		phylink_disconnect_phy(dev->phylink);
+-
+ 	return 0;
+ }
+ 
+@@ -3697,6 +3710,110 @@
+ 	return phylink_ethtool_ksettings_set(dev->phylink, cmd);
+ }
+ 
++static void airoha_ethtool_get_pauseparam(struct net_device *netdev,
++					  struct ethtool_pauseparam *pause)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++
++	if (!dev->phylink)
++		return;
++
++	phylink_ethtool_get_pauseparam(dev->phylink, pause);
++}
++
++static int airoha_ethtool_set_pauseparam(struct net_device *netdev,
++					 struct ethtool_pauseparam *pause)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++
++	if (!dev->phylink)
++		return -EOPNOTSUPP;
++
++	return phylink_ethtool_set_pauseparam(dev->phylink, pause);
++}
++
++static const char airoha_gstrings_stats[][ETH_GSTRING_LEN] = {
++	"rx_ok_pkts",
++	"tx_ok_pkts",
++	"rx_ok_bytes",
++	"tx_ok_bytes",
++	"rx_broadcast",
++	"rx_multicast",
++	"rx_errors",
++	"rx_drops",
++	"rx_crc_errors",
++	"rx_over_errors",
++	"rx_fragments",
++	"rx_jabbers",
++	"tx_broadcast",
++	"tx_multicast",
++	"tx_drops",
++	"rx_len_64",
++	"rx_len_65_127",
++	"rx_len_128_255",
++	"rx_len_256_511",
++	"rx_len_512_1023",
++	"rx_len_1024_1518",
++	"rx_len_1519_max",
++	"tx_len_64",
++	"tx_len_65_127",
++	"tx_len_128_255",
++	"tx_len_256_511",
++	"tx_len_512_1023",
++	"tx_len_1024_1518",
++	"tx_len_1519_max",
++};
++
++static int airoha_ethtool_get_sset_count(struct net_device *netdev, int sset)
++{
++	if (sset == ETH_SS_STATS)
++		return ARRAY_SIZE(airoha_gstrings_stats);
++	return -EOPNOTSUPP;
++}
++
++static void airoha_ethtool_get_strings(struct net_device *netdev,
++				       u32 stringset, u8 *data)
++{
++	if (stringset == ETH_SS_STATS)
++		memcpy(data, airoha_gstrings_stats,
++		       sizeof(airoha_gstrings_stats));
++}
++
++static void airoha_ethtool_get_stats(struct net_device *netdev,
++				     struct ethtool_stats *stats, u64 *data)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++	struct airoha_hw_stats *hw = &dev->stats;
++	unsigned int start;
++	int i;
++
++	airoha_update_hw_stats(dev);
++	do {
++		int idx = 0;
++
++		start = u64_stats_fetch_begin(&hw->syncp);
++		data[idx++] = hw->rx_ok_pkts;
++		data[idx++] = hw->tx_ok_pkts;
++		data[idx++] = hw->rx_ok_bytes;
++		data[idx++] = hw->tx_ok_bytes;
++		data[idx++] = hw->rx_broadcast;
++		data[idx++] = hw->rx_multicast;
++		data[idx++] = hw->rx_errors;
++		data[idx++] = hw->rx_drops;
++		data[idx++] = hw->rx_crc_error;
++		data[idx++] = hw->rx_over_errors;
++		data[idx++] = hw->rx_fragment;
++		data[idx++] = hw->rx_jabber;
++		data[idx++] = hw->tx_broadcast;
++		data[idx++] = hw->tx_multicast;
++		data[idx++] = hw->tx_drops;
++		for (i = 0; i < ARRAY_SIZE(hw->rx_len); i++)
++			data[idx++] = hw->rx_len[i];
++		for (i = 0; i < ARRAY_SIZE(hw->tx_len); i++)
++			data[idx++] = hw->tx_len[i];
++	} while (u64_stats_fetch_retry(&hw->syncp, start));
++}
++
+ static int airoha_qdma_set_chan_tx_sched(struct net_device *netdev,
+ 					 int channel, enum tx_sched_mode mode,
+ 					 const u16 *weights, u8 n_weights)
+@@ -5295,6 +5412,62 @@
+ 	}
+ }
+ 
++static void airoha_set_gdm4_frag(struct airoha_gdm_dev *dev, int speed);
++
++static int airoha_dev_eth_ioctl(struct net_device *netdev,
++				struct ifreq *ifr, int cmd)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++
++	if (!dev->phylink)
++		return -EOPNOTSUPP;
++
++	return phylink_mii_ioctl(dev->phylink, ifr, cmd);
++}
++
++static int airoha_dev_set_features(struct net_device *netdev,
++				   netdev_features_t features)
++{
++	netdev_features_t changed = netdev->features ^ features;
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++
++	if (changed & NETIF_F_LOOPBACK) {
++		bool enable = !!(features & NETIF_F_LOOPBACK);
++		int err;
++
++		if (!dev->pcs || test_bit(AIROHA_DEV_F_PON, &dev->flags))
++			return -EOPNOTSUPP;
++
++		if (enable) {
++			set_bit(AIROHA_DEV_F_LOOPBACK, &dev->flags);
++			if (netif_running(netdev)) {
++				if (dev->phylink)
++					phylink_stop(dev->phylink);
++				airoha_set_gdm4_frag(dev, SPEED_2500);
++				err = airoha_pcs_set_loopback(dev->pcs, true);
++				if (err) {
++					clear_bit(AIROHA_DEV_F_LOOPBACK, &dev->flags);
++					if (dev->phylink)
++						phylink_start(dev->phylink);
++					return err;
++				}
++				netif_carrier_on(netdev);
++				netif_tx_start_all_queues(netdev);
++			}
++		} else {
++			clear_bit(AIROHA_DEV_F_LOOPBACK, &dev->flags);
++			if (netif_running(netdev)) {
++				airoha_pcs_set_loopback(dev->pcs, false);
++				netif_carrier_off(netdev);
++				if (dev->phylink)
++					phylink_start(dev->phylink);
++			}
++		}
++	}
++
++	return 0;
++}
++
+ const struct net_device_ops airoha_netdev_ops = {
+ 	.ndo_init		= airoha_dev_init,
+ 	.ndo_open		= airoha_dev_open,
+@@ -5307,6 +5480,8 @@
+ 	.ndo_setup_tc		= airoha_dev_tc_setup,
+ 	.ndo_bpf		= airoha_dev_bpf,
+ 	.ndo_xdp_xmit		= airoha_dev_xdp_xmit,
++	.ndo_eth_ioctl		= airoha_dev_eth_ioctl,
++	.ndo_set_features	= airoha_dev_set_features,
+ };
+ 
+ static int airoha_ethtool_get_coalesce(struct net_device *netdev,
+@@ -5402,6 +5577,11 @@
+ 	.get_rmon_stats		= airoha_ethtool_get_rmon_stats,
+ 	.get_link_ksettings	= airoha_ethtool_get_link_ksettings,
+ 	.set_link_ksettings	= airoha_ethtool_set_link_ksettings,
++	.get_pauseparam		= airoha_ethtool_get_pauseparam,
++	.set_pauseparam		= airoha_ethtool_set_pauseparam,
++	.get_sset_count		= airoha_ethtool_get_sset_count,
++	.get_strings		= airoha_ethtool_get_strings,
++	.get_ethtool_stats	= airoha_ethtool_get_stats,
+ 	.get_coalesce		= airoha_ethtool_get_coalesce,
+ 	.set_coalesce		= airoha_ethtool_set_coalesce,
+ 	.get_link		= ethtool_op_get_link,
+@@ -5465,12 +5645,8 @@
+ {
+ }
+ 
+-static void airoha_mac_link_up(struct phylink_config *config, struct phy_device *phy,
+-			       unsigned int mode, phy_interface_t interface,
+-			       int speed, int duplex, bool tx_pause, bool rx_pause)
++static void airoha_set_gdm4_frag(struct airoha_gdm_dev *dev, int speed)
+ {
+-	struct airoha_gdm_dev *dev = container_of(config, struct airoha_gdm_dev,
+-						  phylink_config);
+ 	struct airoha_gdm_port *port = dev->port;
+ 	struct airoha_eth *eth = dev->eth;
+ 	u32 frag_size_tx, frag_size_rx;
+@@ -5523,6 +5699,19 @@
+ 	mutex_unlock(&port->link_lock);
+ }
+ 
++static void airoha_mac_link_up(struct phylink_config *config, struct phy_device *phy,
++			       unsigned int mode, phy_interface_t interface,
++			       int speed, int duplex, bool tx_pause, bool rx_pause)
++{
++	struct airoha_gdm_dev *dev = container_of(config, struct airoha_gdm_dev,
++						  phylink_config);
++
++	if (dev->pcs)
++		airoha_pcs_set_pause(dev->pcs, tx_pause, rx_pause);
++
++	airoha_set_gdm4_frag(dev, speed);
++}
++
+ /* Nothing to do in MAC, everything is handled in PCS */
+ static void airoha_mac_link_down(struct phylink_config *config, unsigned int mode,
+ 				 phy_interface_t interface)
+@@ -5539,10 +5728,18 @@
+ 				     struct phylink_pcs **available_pcs,
+ 				     unsigned int num_possible_pcs)
+ {
++	struct airoha_gdm_dev *gdm_dev = container_of(config,
++						      struct airoha_gdm_dev,
++						      phylink_config);
+ 	struct device *dev = config->dev;
++	int ret;
++
++	ret = fwnode_phylink_pcs_parse(dev_fwnode(dev), available_pcs,
++				       num_possible_pcs);
++	if (ret > 0 && num_possible_pcs == 1)
++		gdm_dev->pcs = available_pcs[0];
+ 
+-	return fwnode_phylink_pcs_parse(dev_fwnode(dev), available_pcs,
+-					num_possible_pcs);
++	return ret;
+ }
+ 
+ static int airoha_setup_phylink(struct net_device *netdev)
+@@ -5604,6 +5801,8 @@
+ 		return PTR_ERR(phylink);
+ 
+ 	dev->phylink = phylink;
++	if (dev->pcs && !test_bit(AIROHA_DEV_F_PON, &dev->flags))
++		netdev->hw_features |= NETIF_F_LOOPBACK;
+ 
+ 	return 0;
+ }
