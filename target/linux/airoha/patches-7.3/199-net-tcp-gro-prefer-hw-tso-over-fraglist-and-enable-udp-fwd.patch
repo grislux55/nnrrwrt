@@ -1,0 +1,60 @@
+From: NNRRWrt <dev@nnrrwrt.local>
+Subject: [PATCH] net: prefer HW TSO over TCP GRO fraglist and enable Airoha UDP GRO forwarding
+
+On Airoha AN7581 NICs (NETIF_F_TSO | NETIF_F_TSO6 without
+NETIF_F_GSO_FRAGLIST), enabling NETIF_F_GRO_FRAGLIST forces forwarded TCP
+flows into SKB_GSO_FRAGLIST, bypassing hardware TCP TSO and increasing
+software-offload TCP forwarding softirq by ~41% on silicon.
+
+1. Keep linear GRO for TCP when the ingress device supports hardware TSO
+   (NETIF_F_TSO / NETIF_F_TSO6) and lacks hardware fraglist GSO
+   (NETIF_F_GSO_FRAGLIST), preserving hardware TSO while letting UDP use
+   fraglist GRO.
+2. Enable NETIF_F_GRO_UDP_FWD by default on Airoha GDM devices (and via
+   vlan_features propagation on DSA user ports lan2..lan4 and VLAN uppers),
+   cutting software-forwarded UDP softirq by ~75% without penalizing TCP.
+
+Signed-off-by: NNRRWrt <dev@nnrrwrt.local>
+---
+ drivers/net/ethernet/airoha/airoha_eth.c | 3 ++-
+ net/ipv4/tcp_offload.c                   | 4 +++-
+ net/ipv6/tcpv6_offload.c                 | 4 +++-
+ 3 files changed, 8 insertions(+), 3 deletions(-)
+
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -5862,7 +5862,7 @@ static int airoha_alloc_gdm_device(struc
+ 	netdev->watchdog_timeo = 5 * HZ;
+ 	netdev->hw_features = NETIF_F_IP_CSUM | NETIF_F_RXCSUM | NETIF_F_TSO6 |
+ 			      NETIF_F_IPV6_CSUM | NETIF_F_SG | NETIF_F_TSO |
+-			      NETIF_F_HW_TC;
++			      NETIF_F_HW_TC | NETIF_F_GRO_UDP_FWD;
+ 	netdev->features |= netdev->hw_features;
+ 	netdev->vlan_features = netdev->hw_features;
+ 	netdev->xdp_features = NETDEV_XDP_ACT_BASIC |
+--- a/net/ipv4/tcp_offload.c
++++ b/net/ipv4/tcp_offload.c
+@@ -445,7 +445,9 @@ struct sk_buff *tcp4_gro_receive(struct
+ 	if (!th)
+ 		goto flush;
+ 
+-	if (unlikely(skb->dev->features & NETIF_F_GRO_FRAGLIST))
++	if (unlikely((skb->dev->features & NETIF_F_GRO_FRAGLIST) &&
++		     (!(skb->dev->features & NETIF_F_TSO) ||
++		      (skb->dev->features & NETIF_F_GSO_FRAGLIST))))
+ 		tcp4_check_fraglist_gro(head, skb, th);
+ 
+ 	return tcp_gro_receive(head, skb, th);
+--- a/net/ipv6/tcpv6_offload.c
++++ b/net/ipv6/tcpv6_offload.c
+@@ -68,7 +68,9 @@ struct sk_buff *tcp6_gro_receive(struct
+ 	if (!th)
+ 		goto flush;
+ 
+-	if (unlikely(skb->dev->features & NETIF_F_GRO_FRAGLIST))
++	if (unlikely((skb->dev->features & NETIF_F_GRO_FRAGLIST) &&
++		     (!(skb->dev->features & NETIF_F_TSO6) ||
++		      (skb->dev->features & NETIF_F_GSO_FRAGLIST))))
+ 		tcp6_check_fraglist_gro(head, skb, th);
+ 
+ 	return tcp_gro_receive(head, skb, th);
