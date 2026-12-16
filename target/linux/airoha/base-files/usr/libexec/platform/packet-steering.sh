@@ -10,7 +10,9 @@
 # each airoha_eth netdev's RPS across the CPUs other than its ring-0
 # IRQ CPU.
 
-packet_steering="$1"
+# LuCI omits network.@globals[0].packet_steering when set to its default ('1'),
+# matching packet-steering.uc where an empty argument enables steering.
+packet_steering="${1:-1}"
 steering_flows="$(uci -q get network.@globals[0].steering_flows 2>/dev/null || true)"
 
 ncpus=0
@@ -29,14 +31,17 @@ if [ -w /proc/sys/net/core/rps_sock_flow_entries ]; then
 fi
 
 if [ -x /usr/libexec/network/packet-steering.uc ]; then
-	if [ "${steering_flows:-0}" -gt 0 ] 2>/dev/null; then
+	if [ "$packet_steering" != "0" ] && [ "${steering_flows:-0}" -gt 0 ] 2>/dev/null; then
 		/usr/libexec/network/packet-steering.uc -l "$steering_flows" "$packet_steering"
 	else
 		/usr/libexec/network/packet-steering.uc "$packet_steering"
 	fi
 fi
 
-[ "$packet_steering" = "1" ] || exit 0
+case "$packet_steering" in
+	0|1|2) ;;
+	*) exit 0 ;;
+esac
 [ "$ncpus" -gt 1 ] && [ "$ncpus" -le 30 ] || exit 0
 
 full_mask=$(((1 << ncpus) - 1))
@@ -67,10 +72,18 @@ mask_excluding_cpu() {
 	printf '%x\n' "$mask"
 }
 
-qdma0_cpu="$(irq_cpu_for_name airoha_eth.0 || true)"
-qdma1_cpu="$(irq_cpu_for_name airoha_eth.4 || true)"
-qdma0_mask="$(mask_excluding_cpu "$qdma0_cpu")"
-qdma1_mask="$(mask_excluding_cpu "$qdma1_cpu")"
+if [ "$packet_steering" = "0" ]; then
+	qdma0_mask="0"
+	qdma1_mask="0"
+elif [ "$packet_steering" = "2" ]; then
+	qdma0_mask="$(printf '%x\n' "$full_mask")"
+	qdma1_mask="$qdma0_mask"
+else
+	qdma0_cpu="$(irq_cpu_for_name airoha_eth.0 || true)"
+	qdma1_cpu="$(irq_cpu_for_name airoha_eth.4 || true)"
+	qdma0_mask="$(mask_excluding_cpu "$qdma0_cpu")"
+	qdma1_mask="$(mask_excluding_cpu "$qdma1_cpu")"
+fi
 
 for netdev in /sys/class/net/*; do
 	[ -d "$netdev/queues" ] || continue
@@ -100,16 +113,22 @@ for netdev in /sys/class/net/*; do
 			[ -e "$upper/phys_switch_id" ] || continue
 			for q in "$upper"/queues/rx-*; do
 				[ -w "$q/rps_cpus" ] && printf '%s\n' "$rps_mask" > "$q/rps_cpus" 2>/dev/null || true
-				if [ "${steering_flows:-0}" -gt 0 ] 2>/dev/null && [ -w "$q/rps_flow_cnt" ]; then
-					printf '%s\n' "$steering_flows" > "$q/rps_flow_cnt" 2>/dev/null || true
+				if [ -w "$q/rps_flow_cnt" ]; then
+					if [ "$packet_steering" != "0" ] && [ "${steering_flows:-0}" -gt 0 ] 2>/dev/null; then
+						printf '%s\n' "$steering_flows" > "$q/rps_flow_cnt" 2>/dev/null || true
+					else
+						printf '0\n' > "$q/rps_flow_cnt" 2>/dev/null || true
+					fi
 				fi
 			done
 		done
 		continue
 	fi
 
-	for q in "$netdev"/queues/rx-*/rps_cpus; do
-		[ -w "$q" ] || continue
-		printf '%s\n' "$rps_mask" > "$q" 2>/dev/null || true
+	for q in "$netdev"/queues/rx-*; do
+		[ -w "$q/rps_cpus" ] && printf '%s\n' "$rps_mask" > "$q/rps_cpus" 2>/dev/null || true
+		if [ "$packet_steering" = "0" ] && [ -w "$q/rps_flow_cnt" ]; then
+			printf '0\n' > "$q/rps_flow_cnt" 2>/dev/null || true
+		fi
 	done
 done

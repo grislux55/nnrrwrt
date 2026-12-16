@@ -97,13 +97,15 @@ printf '=== NNRRWrt On-Device Self-Test ===\n'
 
 # 1. IRQ affinity & RPS / RFS
 printf '\n[1/5] IRQ Affinity, RPS & RFS\n'
-PS_MODE="$(uci -q get network.@globals[0].packet_steering 2>/dev/null || true)"
+PS_RAW="$(uci -q get network.@globals[0].packet_steering 2>/dev/null || true)"
+PS_MODE="${PS_RAW:-1}"
+PS_LABEL="${PS_RAW:-1 (default)}"
 SF_CFG="$(uci -q get network.@globals[0].steering_flows 2>/dev/null || true)"
 RFS_LIVE="$(read_num /proc/sys/net/core/rps_sock_flow_entries || echo 0)"
 if [ "$PS_MODE" = "1" ] || [ "$PS_MODE" = "2" ]; then
-	pass "packet_steering=$PS_MODE steering_flows=${SF_CFG:-unset} live_rps_sock_flow_entries=$RFS_LIVE"
+	pass "packet_steering=$PS_LABEL steering_flows=${SF_CFG:-unset} live_rps_sock_flow_entries=$RFS_LIVE"
 else
-	fail "packet_steering is '${PS_MODE:-unset}' (expected 1 or 2)"
+	fail "packet_steering is '$PS_MODE' (expected 1 or 2)"
 fi
 if [ "$RFS_LIVE" -ge 4096 ]; then
 	pass "RFS flow table sized at $RFS_LIVE entries (>= 4096)"
