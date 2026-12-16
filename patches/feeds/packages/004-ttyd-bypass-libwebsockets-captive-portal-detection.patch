@@ -1,0 +1,43 @@
+From: grislux55 <jebchou.hg@gmail.com>
+Subject: [PATCH] ttyd: bypass libwebsockets 5.1+ captive portal detection
+
+libwebsockets 5.1+ enables Secure Streams by default and loads a built-in
+policy whose captive_portal_detect stream probes
+http://connectivitycheck.android.com:80/generate_204 whenever a context
+created with LWS_SERVER_OPTION_EXPLICIT_VHOSTS observes gateway route
+changes (including periodic IPv6 RA updates) via netlink SMD. When that
+outbound probe fails or times out, ttyd logs repeated
+`secstream_h1: CCE with no ss handle [wsicli|...|GET/h1/connectivitycheck.android.com/...]`
+entries to syslog.
+
+Set LWS_SERVER_OPTION_CPD_BYPASS (guarded with #ifdef for older
+libwebsockets) before lws_create_context() so ttyd skips outbound captive
+portal probes completely.
+
+---
+--- a/utils/ttyd/Makefile
++++ b/utils/ttyd/Makefile
+@@ -9,7 +9,7 @@ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=ttyd
+ PKG_VERSION:=1.7.7
+-PKG_RELEASE:=2
++PKG_RELEASE:=3
+ 
+ PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
+ PKG_SOURCE_URL:=https://codeload.github.com/tsl0922/ttyd/tar.gz/$(PKG_VERSION)?
+--- /dev/null
++++ b/utils/ttyd/patches/120-bypass-libwebsockets-cpd.patch
+@@ -0,0 +1,12 @@
++--- a/src/server.c
+++++ b/src/server.c
++@@ -581,6 +581,9 @@ int main(int argc, char **argv) {
++   foreign_loops[0] = server->loop;
++   info.foreign_loops = foreign_loops;
++   info.options |= LWS_SERVER_OPTION_EXPLICIT_VHOSTS;
+++#ifdef LWS_SERVER_OPTION_CPD_BYPASS
+++  info.options |= LWS_SERVER_OPTION_CPD_BYPASS;
+++#endif
++ 
++   context = lws_create_context(&info);
++   if (context == NULL) {
