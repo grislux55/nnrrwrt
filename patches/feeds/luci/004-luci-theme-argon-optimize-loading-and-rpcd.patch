@@ -1,0 +1,222 @@
+diff --git a/themes/luci-theme-argon/Makefile b/themes/luci-theme-argon/Makefile
+index 3e93477..a86d7df 100644
+--- a/themes/luci-theme-argon/Makefile
++++ b/themes/luci-theme-argon/Makefile
+@@ -7,19 +7,18 @@
+ include $(TOPDIR)/rules.mk
+ 
+ LUCI_TITLE:=Argon Theme
+-LUCI_DEPENDS:=+wget-any +jsonfilter +ucode-mod-math
++LUCI_DEPENDS:=+wget-any +jsonfilter +ucode-mod-math +rpcd-mod-ucode
+ LUCI_BASENAME:=argon-config
+ 
+ PKG_VERSION:=3.2.0
+-PKG_RELEASE:=20261124
++PKG_RELEASE:=20261125
+ PKG_PROVIDES:=luci-app-argon-config
+ 
+ PKG_LICENSE:=Apache-2.0 MIT
+ 
+ LUCI_MINIFY_CSS:=0
+-# Ship template source across stable and snapshot runtimes. Precompiled
+-# bytecode would require the SDK's ucode format (see issue #715).
+-LUCI_MINIFY_UT:=0
++LUCI_MINIFY_UT:=1
++LUCI_UT_CFLAGS:=no-interp,dynlink=luci.core,dynlink=luci.argon-palette,dynlink=luci.argon-branding,dynlink=digest,dynlink=log,dynlink=nl80211,dynlink=resolv,dynlink=rtnl,dynlink=ubus,dynlink=uci,dynlink=uloop
+ 
+ define Package/luci-theme-argon/conffiles
+ /etc/config/argon
+diff --git a/themes/luci-theme-argon/root/usr/libexec/rpcd/luci.argon_appearance b/themes/luci-theme-argon/root/usr/libexec/rpcd/luci.argon_appearance
+deleted file mode 100755
+index c0a1774..0000000
+--- a/themes/luci-theme-argon/root/usr/libexec/rpcd/luci.argon_appearance
++++ /dev/null
+@@ -1,39 +0,0 @@
+-#!/bin/sh
+-
+-. /usr/share/libubox/jshn.sh
+-
+-readonly config_dir='/etc/config'
+-
+-status() {
+-	printf '{"result":%s,"mode":"%s"}\n' "$1" "${mode:-normal}"
+-}
+-
+-case "$1" in
+-list)
+-	printf '%s\n' '{"get":{},"set":{"mode":""}}'
+-	;;
+-call)
+-	case "$2" in get|set) ;; *) exit 1 ;; esac
+-	if [ "$2" = set ]; then
+-		read -r input
+-		json_load "$input" || { status 2; exit 0; }
+-		json_get_var requested mode
+-		case "$requested" in normal|light|dark) ;; *) status 2; exit 0 ;; esac
+-	fi
+-	# A private delta directory keeps unrelated UCI changes out of this commit.
+-	umask 077
+-	work="$(mktemp -d /tmp/argon-appearance.XXXXXX)" || { status 1; exit 0; }
+-	trap 'rm -rf "$work"' EXIT
+-	trap 'exit 1' HUP INT TERM
+-	uci -q -c "$config_dir" -t "$work" get 'argon.@global[0]' >/dev/null || { status 1; exit 0; }
+-	current="$(uci -q -c "$config_dir" -t "$work" get 'argon.@global[0].mode')"
+-	mode="$current"
+-	case "$mode" in normal|light|dark) ;; *) mode=normal ;; esac
+-	if [ "$2" = set ] && [ "$current" != "$requested" ]; then
+-		uci -q -c "$config_dir" -t "$work" set "argon.@global[0].mode=$requested" &&
+-			uci -q -c "$config_dir" -t "$work" commit argon || { status 1; exit 0; }
+-		mode="$requested"
+-	fi
+-	status 0
+-	;;
+-esac
+diff --git a/themes/luci-theme-argon/root/usr/share/rpcd/ucode/luci.argon_appearance.uc b/themes/luci-theme-argon/root/usr/share/rpcd/ucode/luci.argon_appearance.uc
+new file mode 100644
+index 0000000..be745b2
+--- /dev/null
++++ b/themes/luci-theme-argon/root/usr/share/rpcd/ucode/luci.argon_appearance.uc
+@@ -0,0 +1,89 @@
++'use strict';
++
++import { lsdir, mkdtemp, rmdir, unlink } from 'fs';
++import { cursor } from 'uci';
++
++const CONFIG_DIR = '/etc/config';
++
++function valid_mode(value) {
++	return (value == 'normal' || value == 'light' || value == 'dark') ? value : 'normal';
++}
++
++function find_global_section(uci) {
++	let found = null;
++
++	uci.foreach('argon', 'global', s => {
++		found = s;
++		return false;
++	});
++
++	return found;
++}
++
++function cleanup_dir(dir) {
++	if (!dir)
++		return;
++
++	for (let entry in lsdir(dir) ?? [])
++		unlink(`${dir}/${entry}`);
++
++	rmdir(dir);
++}
++
++const methods = {
++	get: {
++		call: function() {
++			const uci = cursor(CONFIG_DIR, '/dev/null');
++			const section = find_global_section(uci);
++
++			if (!section)
++				return { result: 1, mode: 'normal' };
++
++			return { result: 0, mode: valid_mode(section.mode) };
++		}
++	},
++
++	set: {
++		args: { mode: '' },
++		call: function(request) {
++			const requested = request.args?.mode;
++
++			if (requested != 'normal' && requested != 'light' && requested != 'dark')
++				return { result: 2, mode: 'normal' };
++
++			let work = mkdtemp('/tmp/argon-appearance.XXXXXX');
++			if (!work)
++				return { result: 1, mode: 'normal' };
++
++			let res = { result: 1, mode: 'normal' };
++
++			try {
++				const uci = cursor(CONFIG_DIR, work);
++				const section = find_global_section(uci);
++
++				if (section) {
++					const current = section.mode;
++					let mode = valid_mode(current);
++
++					if (current != requested) {
++						if (uci.set('argon', section['.name'], 'mode', requested) && uci.commit('argon'))
++							res = { result: 0, mode: requested };
++						else
++							res = { result: 1, mode };
++					}
++					else {
++						res = { result: 0, mode };
++					}
++				}
++			}
++			catch {
++				res = { result: 1, mode: 'normal' };
++			}
++
++			cleanup_dir(work);
++			return res;
++		}
++	}
++};
++
++return { 'luci.argon_appearance': methods };
+diff --git a/themes/luci-theme-argon/ucode/template/themes/argon/head.ut b/themes/luci-theme-argon/ucode/template/themes/argon/head.ut
+index 25f0606..7d91fc8 100644
+--- a/themes/luci-theme-argon/ucode/template/themes/argon/head.ut
++++ b/themes/luci-theme-argon/ucode/template/themes/argon/head.ut
+@@ -18,7 +18,7 @@
+ 
+ {# Shared document head. Callers supply hostname and is_login explicitly. -#}
+ {%
+-	import { access, lsdir, lstat, readfile, stat } from 'fs';
++	import { access, lsdir, lstat, stat } from 'fs';
+ 	import { cursor } from 'uci';
+ 	import { dark_palette, appearance_modes, on_primary } from 'luci.argon-palette';
+ 
+@@ -44,15 +44,20 @@
+ 	const has_argon_config = access('/etc/config/argon');
+ 	let dark_settings = {};
+ 	if (has_argon_config) {
++		let global_cfg = {};
++		cfg.foreach('argon', 'global', s => {
++			global_cfg = s;
++			return false;
++		});
+ 		for (let key in ['dark_primary_mode', 'dark_primary', 'dark_glass_mode', 'blur', 'blur_dark', 'transparency', 'transparency_dark'])
+-			dark_settings[key] = cfg.get_first('argon', 'global', key);
+-		primary = validColor(cfg.get_first('argon', 'global', 'primary'), primary);
+-		dark_primary = validColor(cfg.get_first('argon', 'global', 'dark_primary'), dark_primary);
+-		blur_radius = validNumber(cfg.get_first('argon', 'global', 'blur'), blur_radius, 100);
+-		blur_radius_dark = validNumber(cfg.get_first('argon', 'global', 'blur_dark'), blur_radius_dark, 100);
+-		blur_opacity = validNumber(cfg.get_first('argon', 'global', 'transparency'), blur_opacity, 1);
+-		blur_opacity_dark = validNumber(cfg.get_first('argon', 'global', 'transparency_dark'), blur_opacity_dark, 1);
+-		let configured_mode = cfg.get_first('argon', 'global', 'mode');
++			dark_settings[key] = global_cfg[key];
++		primary = validColor(global_cfg.primary, primary);
++		dark_primary = validColor(global_cfg.dark_primary, dark_primary);
++		blur_radius = validNumber(global_cfg.blur, blur_radius, 100);
++		blur_radius_dark = validNumber(global_cfg.blur_dark, blur_radius_dark, 100);
++		blur_opacity = validNumber(global_cfg.transparency, blur_opacity, 1);
++		blur_opacity_dark = validNumber(global_cfg.transparency_dark, blur_opacity_dark, 1);
++		let configured_mode = global_cfg.mode;
+ 		if (configured_mode == 'normal' || configured_mode == 'dark' || configured_mode == 'light')
+ 			mode = configured_mode;
+ 	}
+@@ -126,9 +131,7 @@
+ 	</style>
+ 	{% endif -%}
+ 	{% if (!is_login): %}
+-	<script src="{{ dispatcher.build_url('admin/translations', dispatcher.lang) }}?v={{ version.luciversion }}"></script>
+-	<script src="{{ resource }}/cbi.js?v={{ version.luciversion }}"></script>
+-	{# LuCI derives the cache version for all dynamically required modules from this URL. -#}
+-	<script src="{{ resource }}/luci.js?v={{ version.luciversion }}-argon-{{ readfile('/www' + media + '/js-version', 16) }}"></script>
++	<script src="{{ dispatcher.build_url('admin/translations', dispatcher.lang) }}?v={{ version.luciversion }}-{{ pkgs_update_time }}"></script>
++	<script src="{{ resource }}/cbi.js?v={{ version.luciversion }}-{{ pkgs_update_time }}"></script>
+ 	{% endif %}
+ </head>
