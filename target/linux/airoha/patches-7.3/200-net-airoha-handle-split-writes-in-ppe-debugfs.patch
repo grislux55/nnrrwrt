@@ -1,0 +1,400 @@
+From: grislux55 <jebchou.hg@gmail.com>
+Subject: [PATCH] net: airoha: handle split musl writev() writes in PPE debugfs
+
+Linux debugfs full-proxy fops only wire .write (not .write_iter), so a
+writev(2) call loops over each iovec and invokes .write separately. musl
+stdio flushes formatted output such as `printf '%s %u %u\n' ...` using a
+two-iovec writev() with the line body in iov[0] and the trailing "\n" in
+iov[1].
+
+On /sys/kernel/debug/ppe/hqos_clients, the trailing "\n" chunk reached
+airoha_ppe_hqos_replace() as a second write, parsed to count=0, and wiped
+the client table installed by iov[0] while returning success. On the
+single-line debugfs controls (bind_rate, pon_pbit_offload, aging,
+napi_budget, napi_defer), the trailing "\n" failed sscanf() with -EINVAL.
+
+Accumulate per-fd writes in airoha_ppe_debugfs_hqos_clients_write(), ignore
+pure-whitespace standalone writes, keep trailing whitespace separators
+without re-applying the table, and guard airoha_ppe_hqos_replace() against
+pure-whitespace input so callers clear explicitly via "clear" or "-". Allow
+"clear"/"-" mid-stream in airoha_hqos_parse_table(), cover it in KUnit, and
+accept trailing whitespace-only writes after *ppos > 0 on the single-line
+PPE debugfs controls.
+---
+
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -1551,7 +1551,7 @@
+ 			continue;
+ 		if (!strcmp(s, "clear") || !strcmp(s, "-")) {
+ 			memset(tbl, 0, sizeof(*tbl));
+-			return 0;
++			continue;
+ 		}
+ 
+ 		if (sscanf(s, "%31s %u %u", mac_str, &up_kbps, &down_kbps) != 3)
+@@ -1807,6 +1807,9 @@
+ 	struct airoha_qdma *qdma1 = &eth->qdma[1];
+ 	int i, ch, err, affected_cnt = 0;
+ 
++	if (!buf || !*skip_spaces(buf))
++		return 0;
++
+ 	new_tbl = kzalloc(sizeof(*new_tbl), GFP_KERNEL);
+ 	if (!new_tbl)
+ 		return -ENOMEM;
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+@@ -4,6 +4,10 @@
+  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
+  */
+ 
++#include <linux/mutex.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++
+ #include "airoha_regs.h"
+ #include "airoha_eth.h"
+ 
+@@ -260,6 +264,26 @@
+ 			   inode->i_private);
+ }
+ 
++static int airoha_ppe_debugfs_copy_line(const char __user *user_buf,
++					size_t count, loff_t *ppos,
++					char *buf, size_t buf_size)
++{
++	if (!count || count >= buf_size)
++		return -EINVAL;
++	if (copy_from_user(buf, user_buf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++
++	/* musl stdio writev() splits formatted output and its trailing
++	 * newline across separate debugfs .write calls. Accept a trailing
++	 * whitespace-only chunk as a no-op once a line has been written.
++	 */
++	if (*ppos > 0 && !*skip_spaces(buf))
++		return 0;
++
++	return 1;
++}
++
+ static ssize_t airoha_ppe_debugfs_bind_rate_write(struct file *file,
+ 						  const char __user *user_buf,
+ 						  size_t count, loff_t *ppos)
+@@ -270,11 +294,13 @@
+ 	char buf[32];
+ 	int ret;
+ 
+-	if (count >= sizeof(buf))
+-		return -EINVAL;
+-	if (copy_from_user(buf, user_buf, count))
+-		return -EFAULT;
+-	buf[count] = '\0';
++	ret = airoha_ppe_debugfs_copy_line(user_buf, count, ppos, buf,
++					   sizeof(buf));
++	if (ret <= 0) {
++		if (!ret)
++			*ppos += count;
++		return ret ? ret : count;
++	}
+ 
+ 	ret = sscanf(buf, "%u %u", &l2b, &l3);
+ 	if (ret == 1)
+@@ -285,6 +311,7 @@
+ 		return -ERANGE;
+ 
+ 	airoha_ppe_set_bind_rate(ppe, l2b, l3);
++	*ppos += count;
+ 
+ 	return count;
+ }
+@@ -315,11 +342,13 @@
+ 	char buf[32];
+ 	int ret;
+ 
+-	if (count >= sizeof(buf))
+-		return -EINVAL;
+-	if (copy_from_user(buf, user_buf, count))
+-		return -EFAULT;
+-	buf[count] = '\0';
++	ret = airoha_ppe_debugfs_copy_line(user_buf, count, ppos, buf,
++					   sizeof(buf));
++	if (ret <= 0) {
++		if (!ret)
++			*ppos += count;
++		return ret ? ret : count;
++	}
+ 
+ 	ret = sscanf(buf, "%u %u", &offload, &ib2_pcp);
+ 	if (ret == 1)
+@@ -332,6 +361,7 @@
+ 	WRITE_ONCE(airoha_pon_pbit_offload, !!offload);
+ 	WRITE_ONCE(airoha_pon_pbit_ib2_pcp, !!ib2_pcp);
+ 	airoha_ppe_flush_pon_flows(ppe->eth);
++	*ppos += count;
+ 
+ 	return count;
+ }
+@@ -398,12 +428,21 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(airoha_ppe_debugfs_qos);
+ 
++#define AIROHA_HQOS_DBG_MAX_BUF		1024
++
++struct airoha_hqos_dbg_ctx {
++	struct airoha_ppe *ppe;
++	struct mutex lock;
++	char *wbuf;
++	size_t wlen;
++};
++
+ static int airoha_ppe_debugfs_hqos_clients_show(struct seq_file *m,
+ 						void *private)
+ {
+-	struct airoha_ppe *ppe = m->private;
++	struct airoha_hqos_dbg_ctx *ctx = m->private;
+ 
+-	airoha_ppe_hqos_dump(ppe, m);
++	airoha_ppe_hqos_dump(ctx->ppe, m);
+ 
+ 	return 0;
+ }
+@@ -411,8 +450,39 @@
+ static int airoha_ppe_debugfs_hqos_clients_open(struct inode *inode,
+ 						struct file *file)
+ {
+-	return single_open(file, airoha_ppe_debugfs_hqos_clients_show,
+-			   inode->i_private);
++	struct airoha_hqos_dbg_ctx *ctx;
++	int err;
++
++	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
++	if (!ctx)
++		return -ENOMEM;
++
++	ctx->ppe = inode->i_private;
++	mutex_init(&ctx->lock);
++
++	err = single_open(file, airoha_ppe_debugfs_hqos_clients_show, ctx);
++	if (err) {
++		mutex_destroy(&ctx->lock);
++		kfree(ctx);
++		return err;
++	}
++
++	return 0;
++}
++
++static int airoha_ppe_debugfs_hqos_clients_release(struct inode *inode,
++						   struct file *file)
++{
++	struct seq_file *m = file->private_data;
++	struct airoha_hqos_dbg_ctx *ctx = m->private;
++	int ret;
++
++	ret = single_release(inode, file);
++	mutex_destroy(&ctx->lock);
++	kfree(ctx->wbuf);
++	kfree(ctx);
++
++	return ret;
+ }
+ 
+ static ssize_t airoha_ppe_debugfs_hqos_clients_write(struct file *file,
+@@ -421,19 +491,68 @@
+ 						     loff_t *ppos)
+ {
+ 	struct seq_file *m = file->private_data;
+-	struct airoha_ppe *ppe = m->private;
+-	char *buf;
+-	int err;
++	struct airoha_hqos_dbg_ctx *ctx = m->private;
++	char *chunk;
++	size_t old_len;
++	int err = 0;
++
++	if (!count)
++		return 0;
++	if (count > AIROHA_HQOS_DBG_MAX_BUF)
++		return -EINVAL;
+ 
+-	if (count > 1024)
++	chunk = memdup_user_nul(user_buf, count);
++	if (IS_ERR(chunk))
++		return PTR_ERR(chunk);
++	if (memchr(chunk, '\0', count)) {
++		kfree(chunk);
+ 		return -EINVAL;
++	}
+ 
+-	buf = memdup_user_nul(user_buf, count);
+-	if (IS_ERR(buf))
+-		return PTR_ERR(buf);
++	mutex_lock(&ctx->lock);
++	if (count > AIROHA_HQOS_DBG_MAX_BUF - ctx->wlen) {
++		err = -EINVAL;
++		goto out_unlock;
++	}
++	if (!ctx->wbuf) {
++		ctx->wbuf = kzalloc(AIROHA_HQOS_DBG_MAX_BUF + 1, GFP_KERNEL);
++		if (!ctx->wbuf) {
++			err = -ENOMEM;
++			goto out_unlock;
++		}
++	}
++
++	/* Ignore standalone pure-whitespace writes so callers clear explicitly
++	 * via "clear" or "-". When a prior chunk already populated this fd,
++	 * keep the whitespace (e.g. musl writev()'s split "\n") as a line
++	 * separator without re-applying the table.
++	 */
++	if (!*skip_spaces(chunk)) {
++		if (ctx->wlen) {
++			memcpy(ctx->wbuf + ctx->wlen, chunk, count);
++			ctx->wlen += count;
++			ctx->wbuf[ctx->wlen] = '\0';
++		}
++		goto out_done;
++	}
++
++	old_len = ctx->wlen;
++	memcpy(ctx->wbuf + old_len, chunk, count);
++	ctx->wlen = old_len + count;
++	ctx->wbuf[ctx->wlen] = '\0';
++
++	err = airoha_ppe_hqos_replace(ctx->ppe, ctx->wbuf);
++	if (err) {
++		ctx->wlen = old_len;
++		ctx->wbuf[old_len] = '\0';
++		goto out_unlock;
++	}
+ 
+-	err = airoha_ppe_hqos_replace(ppe, buf);
+-	kfree(buf);
++out_done:
++	*ppos += count;
++out_unlock:
++	mutex_unlock(&ctx->lock);
++	kfree(chunk);
+ 
+ 	return err ? err : count;
+ }
+@@ -443,7 +562,7 @@
+ 	.open = airoha_ppe_debugfs_hqos_clients_open,
+ 	.read = seq_read,
+ 	.llseek = seq_lseek,
+-	.release = single_release,
++	.release = airoha_ppe_debugfs_hqos_clients_release,
+ 	.write = airoha_ppe_debugfs_hqos_clients_write,
+ };
+ 
+@@ -474,12 +593,15 @@
+ 	struct airoha_ppe *ppe = m->private;
+ 	unsigned int non_l4, udp, tcp, tcp_fin;
+ 	char buf[64];
++	int ret;
+ 
+-	if (count >= sizeof(buf))
+-		return -EINVAL;
+-	if (copy_from_user(buf, user_buf, count))
+-		return -EFAULT;
+-	buf[count] = '\0';
++	ret = airoha_ppe_debugfs_copy_line(user_buf, count, ppos, buf,
++					   sizeof(buf));
++	if (ret <= 0) {
++		if (!ret)
++			*ppos += count;
++		return ret ? ret : count;
++	}
+ 
+ 	if (sscanf(buf, "%u %u %u %u", &non_l4, &udp, &tcp, &tcp_fin) != 4)
+ 		return -EINVAL;
+@@ -488,6 +610,7 @@
+ 		return -ERANGE;
+ 
+ 	airoha_ppe_set_aging(ppe, non_l4, udp, tcp, tcp_fin);
++	*ppos += count;
+ 
+ 	return count;
+ }
+@@ -530,11 +653,13 @@
+ 	char buf[32];
+ 	int ret;
+ 
+-	if (count >= sizeof(buf))
+-		return -EINVAL;
+-	if (copy_from_user(buf, user_buf, count))
+-		return -EFAULT;
+-	buf[count] = '\0';
++	ret = airoha_ppe_debugfs_copy_line(user_buf, count, ppos, buf,
++					   sizeof(buf));
++	if (ret <= 0) {
++		if (!ret)
++			*ppos += count;
++		return ret ? ret : count;
++	}
+ 
+ 	ret = sscanf(buf, "%u %u", &rx_weight, &tx_weight);
+ 	if (ret == 1)
+@@ -546,6 +671,7 @@
+ 		return -ERANGE;
+ 
+ 	airoha_eth_set_napi_budget(ppe->eth, rx_weight, tx_weight);
++	*ppos += count;
+ 
+ 	return count;
+ }
+@@ -589,12 +715,15 @@
+ 	unsigned long timeout_ns;
+ 	unsigned int defer_irqs;
+ 	char buf[32];
++	int ret;
+ 
+-	if (count >= sizeof(buf))
+-		return -EINVAL;
+-	if (copy_from_user(buf, user_buf, count))
+-		return -EFAULT;
+-	buf[count] = '\0';
++	ret = airoha_ppe_debugfs_copy_line(user_buf, count, ppos, buf,
++					   sizeof(buf));
++	if (ret <= 0) {
++		if (!ret)
++			*ppos += count;
++		return ret ? ret : count;
++	}
+ 
+ 	if (sscanf(buf, "%lu %u", &timeout_ns, &defer_irqs) != 2)
+ 		return -EINVAL;
+@@ -602,6 +731,7 @@
+ 		return -ERANGE;
+ 
+ 	airoha_eth_set_napi_defer(ppe->eth, timeout_ns, defer_irqs);
++	*ppos += count;
+ 
+ 	return count;
+ }
+--- a/drivers/net/ethernet/airoha/airoha_hwaccel_kunit.c
++++ b/drivers/net/ethernet/airoha/airoha_hwaccel_kunit.c
+@@ -180,9 +180,19 @@
+ 				"02:11:22:33:44:55 0 0\n", tbl),
+ 			-EINVAL);
+ 
+-	/* Explicit clear resets the table cleanly. */
++	/* Explicit clear resets the table cleanly, including mid-stream. */
+ 	KUNIT_EXPECT_EQ(test, airoha_hqos_parse_table("clear\n", tbl), 0);
+ 	KUNIT_EXPECT_EQ(test, tbl->count, (u8)0);
++	KUNIT_EXPECT_EQ(test,
++			airoha_hqos_parse_table(
++				"02:11:22:33:44:55 50000 200000\nclear\n", tbl),
++			0);
++	KUNIT_EXPECT_EQ(test, tbl->count, (u8)0);
++	KUNIT_EXPECT_EQ(test,
++			airoha_hqos_parse_table(
++				"clear\n02:11:22:33:44:55 50000 200000\n", tbl),
++			0);
++	KUNIT_EXPECT_EQ(test, tbl->count, (u8)1);
+ }
+ 
+ static void airoha_hwaccel_test_rx_delay_int_encoding(struct kunit *test)
