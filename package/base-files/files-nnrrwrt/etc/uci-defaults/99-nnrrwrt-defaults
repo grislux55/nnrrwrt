@@ -50,6 +50,15 @@ if [ -f /etc/config/uhttpd ]; then
 			uci add_list uhttpd.main.listen_https='[::]:443'
 		fi
 	fi
+
+	if [ -f /usr/lib/uhttpd_ucode.so ] && [ -f /usr/share/ucode/luci/uhttpd.uc ]; then
+		case " $(uci -q get uhttpd.main.ucode_prefix || true) " in
+			*" /cgi-bin/luci="*) ;;
+			*)
+				uci add_list uhttpd.main.ucode_prefix='/cgi-bin/luci=/usr/share/ucode/luci/uhttpd.uc'
+				;;
+		esac
+	fi
 fi
 
 backfill_board_leds() {
