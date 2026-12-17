@@ -1,8 +1,21 @@
+diff --git a/luci.mk b/luci.mk
+index e95d73e38d..40662eb256 100644
+--- a/luci.mk
++++ b/luci.mk
+@@ -314,7 +314,7 @@ endif
+ ifeq ($(LUCI_MINIFY_UT),1)
+   define UtMin
+ 	$(FIND) $(1) -type f -name '*.ut' | while read src; do \
+-		ucode -T, -s -c$(LUCI_UT_CFLAGS) -o "$$$$src.o" "$$$$src" || exit 1; \
++		ucode $(LUCI_UT_FLAGS) -T, -s -c$(LUCI_UT_CFLAGS) -o "$$$$src.o" "$$$$src" || exit 1; \
+ 		mv "$$$$src.o" "$$$$src" && chmod 0644 "$$$$src"; \
+ 	done
+   endef
 diff --git a/themes/luci-theme-argon/Makefile b/themes/luci-theme-argon/Makefile
-index 3e93477..a86d7df 100644
+index 3e93477c4f..932d074094 100644
 --- a/themes/luci-theme-argon/Makefile
 +++ b/themes/luci-theme-argon/Makefile
-@@ -7,19 +7,18 @@
+@@ -7,19 +7,19 @@
  include $(TOPDIR)/rules.mk
  
  LUCI_TITLE:=Argon Theme
@@ -12,7 +25,7 @@ index 3e93477..a86d7df 100644
  
  PKG_VERSION:=3.2.0
 -PKG_RELEASE:=20261124
-+PKG_RELEASE:=20261125
++PKG_RELEASE:=20261126
  PKG_PROVIDES:=luci-app-argon-config
  
  PKG_LICENSE:=Apache-2.0 MIT
@@ -22,13 +35,14 @@ index 3e93477..a86d7df 100644
 -# bytecode would require the SDK's ucode format (see issue #715).
 -LUCI_MINIFY_UT:=0
 +LUCI_MINIFY_UT:=1
-+LUCI_UT_CFLAGS:=no-interp,dynlink=luci.core,dynlink=luci.argon-palette,dynlink=luci.argon-branding,dynlink=digest,dynlink=log,dynlink=nl80211,dynlink=resolv,dynlink=rtnl,dynlink=ubus,dynlink=uci,dynlink=uloop
++LUCI_UT_FLAGS=-L "$(PKG_BUILD_DIR)/root/usr/share/ucode"
++LUCI_UT_CFLAGS:=no-interp,dynlink=luci.core,dynlink=digest,dynlink=log,dynlink=math,dynlink=nl80211,dynlink=resolv,dynlink=rtnl,dynlink=ubus,dynlink=uci,dynlink=uloop
  
  define Package/luci-theme-argon/conffiles
  /etc/config/argon
 diff --git a/themes/luci-theme-argon/root/usr/libexec/rpcd/luci.argon_appearance b/themes/luci-theme-argon/root/usr/libexec/rpcd/luci.argon_appearance
 deleted file mode 100755
-index c0a1774..0000000
+index c0a1774584..0000000000
 --- a/themes/luci-theme-argon/root/usr/libexec/rpcd/luci.argon_appearance
 +++ /dev/null
 @@ -1,39 +0,0 @@
@@ -73,7 +87,7 @@ index c0a1774..0000000
 -esac
 diff --git a/themes/luci-theme-argon/root/usr/share/rpcd/ucode/luci.argon_appearance.uc b/themes/luci-theme-argon/root/usr/share/rpcd/ucode/luci.argon_appearance.uc
 new file mode 100644
-index 0000000..be745b2
+index 0000000000..be745b25d4
 --- /dev/null
 +++ b/themes/luci-theme-argon/root/usr/share/rpcd/ucode/luci.argon_appearance.uc
 @@ -0,0 +1,89 @@
@@ -167,7 +181,7 @@ index 0000000..be745b2
 +
 +return { 'luci.argon_appearance': methods };
 diff --git a/themes/luci-theme-argon/ucode/template/themes/argon/head.ut b/themes/luci-theme-argon/ucode/template/themes/argon/head.ut
-index 25f0606..7d91fc8 100644
+index 25f0606af7..7d91fc8958 100644
 --- a/themes/luci-theme-argon/ucode/template/themes/argon/head.ut
 +++ b/themes/luci-theme-argon/ucode/template/themes/argon/head.ut
 @@ -18,7 +18,7 @@
